@@ -535,8 +535,11 @@ final class PageRoom {
     }
 
     /// Only a script's or an agent's tab, and only while it has no window.
-    func house(_ tab: Tab) {
-        guard tab.bench, tab.web.window == nil else { return }
+    /// `yours`: one of your tabs an agent let in without asking is using,
+    /// laid out off screen while it isn't on yours; the window takes it
+    /// back the moment you go to it (StageView.placeWanted).
+    func house(_ tab: Tab, yours: Bool = false) {
+        guard tab.bench || (yours && !tab.shy), tab.web.window == nil else { return }
         let window = made()
         tab.web.frame = window.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         tab.web.autoresizingMask = [.width, .height]

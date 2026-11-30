@@ -1510,6 +1510,12 @@ final class AgentControl: ObservableObject {
         switch refusal {
         case nil:
             work(on: found, session)
+            // One of yours it may use: woken if asleep (as a tab restored
+            // at launch is), and laid out off screen if not on yours.
+            if let found, owner(of: found.id) == nil, session.consent.usesTabs {
+                found.wake()
+                PageRoom.shared.house(found, yours: true)
+            }
             return found!
         case "not_yours":
             throw AgentRefusal(code: "not_yours", message: "That tab is the person's own: it can be read, never used",
@@ -1538,11 +1544,24 @@ final class AgentControl: ObservableObject {
     /// A script of Search's, in Search's world, on the tab's page: its own
     /// tab housed off screen first; one of yours read as it is, and never
     /// woken for it.
-    private func page(_ tab: Tab, _ session: AgentSession, _ script: String,
+    private func page(_ tab: Tab, _ session: AgentSession, _ script: String, until: Date? = nil,
                       _ done: @escaping (Result<[String: Any], AgentRefusal>) -> Void) {
         guard live(session) else {
             done(.failure(AgentRefusal(code: "stopped", message: "Stopped in Search")))
             return
+        }
+        // One of yours just woken for it: read once it has loaded, not the
+        // empty page before.
+        let unloaded = tab.address?.scheme?.hasPrefix("http") == true
+            && (tab.built?.url?.absoluteString ?? "about:blank") == "about:blank"
+        if !tab.bench, session.consent.usesTabs, tab.loading || unloaded {
+            let limit = until ?? Date().addingTimeInterval(15)
+            if Date() < limit {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    self?.page(tab, session, script, until: limit, done)
+                }
+                return
+            }
         }
         let web: WKWebView
         if tab.bench {

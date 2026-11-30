@@ -163,6 +163,32 @@ def main():
         t.ok("it takes your tab elsewhere", not err and went.get("url", "").endswith("/yours-again"), went)
         t.ok("and your tab stays out of its group", tab_group("/yours-again") == "", tab_group("/yours-again"))
 
+        # ---- a real tab of yours, in the background, then asleep (as tabs
+        # restored at launch are): woken and used all the same
+        back = sv.sp("open", url=f"{BASE}/yours", foreground=False)["resultID"]
+        time.sleep(2)
+        for state in ("in the background", "asleep"):
+            if state == "asleep":
+                slept = sv.cmd({"do": "sleep", "id": back})
+                t.ok("your background tab is put to sleep", slept.get("asleep") is True, slept)
+            listed, _ = claude.tool("list_tabs")
+            page = next((x["page"] for x in listed.get("tabs", []) if x["url"].endswith("/yours") and not x.get("mine")), None)
+            read, err = claude.tool("read_page", page=page)
+            nodes = read.get("nodes", []) if not err else []
+            box = next((n for n in nodes if n.get("role") == "textbox"), {})
+            t.ok(f"{state}: read, with handles", box.get("element"), read)
+            typed, err = claude.tool("type", element=box.get("element", ""), text="hi")
+            t.ok(f"{state}: typed in", not err and typed.get("verified"), typed)
+            link = next((n for n in nodes if n.get("role") == "link" and n.get("name") == "Next"), {})
+            clicked, err = claude.tool("click", element=link.get("element", ""))
+            t.ok(f"{state}: clicked", not err and clicked.get("url", "").endswith("/yours-next"), clicked)
+            claude.tool("navigate", page=page, url=f"{BASE}/yours")
+        # Gone to by you, it is back in your window, not left off screen.
+        sv.cmd({"do": "select", "id": back})
+        time.sleep(1.5)
+        seen = sv.cmd({"do": "probe"}).get("pageActivity", {})
+        t.ok("your tab, gone to, is back in your window", seen.get("inBrowserWindow") is True, seen)
+
         # ---- a second Claude Code connection: the same group
         claude2 = ac.Client("claude-code"); clients.append(claude2)
         _, err = claude2.tool("open_tab", url=f"{BASE}/claude-2")
