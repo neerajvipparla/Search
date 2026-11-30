@@ -101,6 +101,17 @@ struct AgentConsent: Equatable {
     mutating func end() {
         state = .ended
         seesTabs = false
+        usesTabs = false
+    }
+
+    /// Let in without asking (Settings › Let agents in without asking):
+    /// your tabs it may use as well as read — click, type, go elsewhere —
+    /// as it does its own. Private tabs are never there at all.
+    private(set) var usesTabs = false
+
+    mutating func letUseTabs() {
+        guard state == .allowed, seesTabs else { return }
+        usesTabs = true
     }
 
     /// What a request may do now.
@@ -115,10 +126,10 @@ struct AgentConsent: Equatable {
     }
 
     /// A tab of its own it may read and drive; one of yours only read, and
-    /// only if you said so.
+    /// only if you said so — or drive too, once let in without asking.
     func may(_ use: Use, own: Bool) -> Bool {
         guard state == .allowed else { return false }
-        return own || (use == .read && seesTabs)
+        return own || (seesTabs && (use == .read || usesTabs))
     }
 }
 
@@ -515,6 +526,12 @@ final class AgentControl: ObservableObject {
     private func contains(_ session: AgentSession) -> Bool { sessions[session.id] === session }
     private func owner(of tab: Tab.ID) -> AgentSession? {
         owners[tab].flatMap { sessions[$0] }
+    }
+    /// A tab it may work in as its own: its own, or one of yours once let
+    /// in without asking (AgentConsent.usesTabs). Never another agent's.
+    private func usable(_ tab: Tab, by session: AgentSession) -> Bool {
+        let owner = owner(of: tab.id)
+        return owner === session || (owner == nil && session.consent.usesTabs)
     }
     private(set) var running = false
     private var listener: Int32 = -1
@@ -1067,6 +1084,7 @@ final class AgentControl: ObservableObject {
             session.auto = true
             session.networkAllowed = true
             session.consent.answer(allow: true, seesTabs: true)
+            session.consent.letUseTabs()
             objectWillChange.send()
             Self.log.notice("allowed without asking: \(session.client, privacy: .public) (\(session.program, privacy: .public))")
             admitted(session)
@@ -1578,7 +1596,7 @@ final class AgentControl: ObservableObject {
     private func settle(_ tab: Tab, _ session: AgentSession, timeout: Double, _ answer: @escaping ([String: Any]) -> Void) {
         let limit = Date().addingTimeInterval(min(max(timeout, 0), 30))
         func look() {
-            guard live(session), owner(of: tab.id) === session,
+            guard live(session), usable(tab, by: session),
                   session.browser?.tabs.contains(where: { $0.id == tab.id }) == true else {
                 answer(AgentRefusal(code: "stale_page", message: "The tab closed while waiting").said)
                 return
@@ -1587,7 +1605,7 @@ final class AgentControl: ObservableObject {
                 // A beat for the document's own scripts to settle.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self else { return }
-                    guard live(session), owner(of: tab.id) === session,
+                    guard live(session), usable(tab, by: session),
                           session.browser?.tabs.contains(where: { $0.id == tab.id }) == true else {
                         answer(AgentRefusal(code: "stale_page", message: "The tab closed while waiting").said)
                         return
@@ -1633,11 +1651,12 @@ final class AgentControl: ObservableObject {
             case .failure(let refusal): answer(refusal.said)
             case .success(var out):
                 session.snaps[handle] = snap
-                let own = self.owner(of: tab.id) === session
+                let own = self.usable(tab, by: session)
                 out["nodes"] = (out["nodes"] as? [[String: Any]] ?? []).map { node in
                     var node = node
                     let index = node.removeValue(forKey: "e") as? Int ?? -1
-                    // Your tabs are read, never touched: no handles to touch them by.
+                    // Your tabs are read, never touched — no handles to touch them by —
+                    // unless it was let in without asking.
                     if own { node["element"] = "\(handle).s\(snap).e\(index)" }
                     if let href = node["href"] as? String { node["href"] = AgentRules.url(href) }
                     // A frame named by its address, when it has no title.
@@ -1746,7 +1765,7 @@ final class AgentControl: ObservableObject {
         let tab = try self.tab(request, session, browser, .read)
         let timeout = min(max(request["timeout"] as? Double ?? 10, 0), 30)
         let condition: AgentRules.Condition
-        switch AgentRules.condition(request, own: owner(of: tab.id) === session) {
+        switch AgentRules.condition(request, own: usable(tab, by: session)) {
         case .failure(let refusal): throw refusal
         case .success(let made): condition = made
         }

@@ -721,7 +721,7 @@ enum SettingsIndex {
               keys: ["agents"],
               words: ["agent", "ai", "claude", "claude code", "codex", "mcp", "automation", "computer use", "developer"]),
         .init(id: "agents.unasked", group: "developer", icon: "bolt.horizontal",
-              title: "Let agents in without asking", detail: "No question in the window: an agent gets your open tabs and network capture at once",
+              title: "Let agents in without asking", detail: "No question in the window: an agent may read and use your open tabs, and capture network traffic",
               more: "Any program on this Mac that connects as an agent is let in. Its tabs are grouped under its name (Claude, Codex, OpenCode). Stop still ends it, and it still never sees passwords, card numbers, one-time codes, private tabs, cookies or Settings.",
               keys: ["agents.unasked"],
               words: ["agent", "permission", "ask", "allow", "autonomous", "agentic", "claude", "codex", "opencode"]),

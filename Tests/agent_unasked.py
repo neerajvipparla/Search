@@ -93,7 +93,11 @@ class ac:
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
-        data = f"<!doctype html><title>{self.path}</title><p>{self.path}".encode()
+        body = f"<p>{self.path}"
+        if self.path == "/yours":
+            # Your tab, with something to type in and a link to follow.
+            body += '<input id=q aria-label=Query><a href="/yours-next">Next</a>'
+        data = f"<!doctype html><title>{self.path}</title>{body}".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -143,6 +147,21 @@ def main():
         t.ok("Claude's tab is in the Claude group", ac.until(lambda: tab_group("/claude-1") == "Claude"),
              sv.cmd({"do": "tabs"}))
         t.ok("your tab is in no group", tab_group("/yours") == "", tab_group("/yours"))
+
+        # ---- your tab: used as well as read
+        mine = next((x["page"] for x in listed.get("tabs", []) if x["url"].endswith("/yours")), None)
+        read, err = claude.tool("read_page", page=mine)
+        nodes = read.get("nodes", []) if not err else []
+        box = next((n for n in nodes if n.get("role") == "textbox"), {})
+        link = next((n for n in nodes if n.get("role") == "link" and n.get("name") == "Next"), {})
+        t.ok("your tab is read with handles to use it by", box.get("element") and link.get("element"), read)
+        typed, err = claude.tool("type", element=box.get("element", ""), text="hello")
+        t.ok("it types in your tab", not err and typed.get("verified"), typed)
+        clicked, err = claude.tool("click", element=link.get("element", ""))
+        t.ok("it clicks in your tab", not err and clicked.get("url", "").endswith("/yours-next"), clicked)
+        went, err = claude.tool("navigate", page=mine, url=f"{BASE}/yours-again")
+        t.ok("it takes your tab elsewhere", not err and went.get("url", "").endswith("/yours-again"), went)
+        t.ok("and your tab stays out of its group", tab_group("/yours-again") == "", tab_group("/yours-again"))
 
         # ---- a second Claude Code connection: the same group
         claude2 = ac.Client("claude-code"); clients.append(claude2)

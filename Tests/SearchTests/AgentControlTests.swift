@@ -57,6 +57,22 @@ final class AgentControlTests: XCTestCase {
         XCTAssertFalse(consent.may(.drive, own: false))
     }
 
+    func testLetInWithoutAskingUsesYourTabs() {
+        var consent = AgentConsent()
+        consent.hello()
+        consent.answer(allow: true, seesTabs: true)
+        consent.letUseTabs()
+        XCTAssertTrue(consent.may(.drive, own: false))
+        consent.end()
+        XCTAssertFalse(consent.may(.drive, own: false), "Stop takes it back")
+
+        var unseen = AgentConsent()
+        unseen.hello()
+        unseen.answer(allow: true, seesTabs: false)
+        unseen.letUseTabs()
+        XCTAssertFalse(unseen.may(.drive, own: false), "never a tab it can't see")
+    }
+
     func testRefusedAndEndedAreFinal() {
         var refused = AgentConsent()
         refused.hello()
