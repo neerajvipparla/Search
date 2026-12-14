@@ -3016,9 +3016,28 @@ final class PageView: WKWebView {
         gateTrackingAreas()
     }
 
+    /// Drawn as if seen while it is in the room off every screen, for an
+    /// agent working with it (PageRoom.draw); anywhere else WebKit's own
+    /// rule holds again, that a page in a covered window isn't drawn.
+    var drawWanted = false {
+        didSet { drawInRoom() }
+    }
+    private var drawingInRoom = false
+
+    private func drawInRoom() {
+        let wanted = drawWanted && window != nil && window === PageRoom.shared.window
+        guard wanted != drawingInRoom else { return }
+        let occlusion = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+        guard responds(to: occlusion) else { return }
+        drawingInRoom = wanted
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(method(for: occlusion), to: Setter.self)(self, occlusion, !wanted)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         gateTrackingAreas()
+        drawInRoom()
         guard window != nil, onWindow != nil else { return }
         // Not in this very step: the stage puts the view in its window and
         // only then gives it its size, and a page asked to load before that

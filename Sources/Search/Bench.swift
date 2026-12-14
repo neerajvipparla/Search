@@ -649,10 +649,12 @@ final class Bench {
                 } else {
                     AgentTrust.shared.forgetAll()
                 }
-            // Idle and letting go sooner, in seconds.
+            // Idle and letting go sooner, in seconds, and the tabs of a
+            // connection let go kept for less long ("keep").
             case "idle":
                 agents.idleForTest = request["after"] as? Double
                 agents.letGoForTest = request["letGo"] as? Double
+                agents.keepForTest = request["keep"] as? Double
             case "deny": agents.answerForTest(allow: false, seesTabs: false)
             // The question's Allow pressed with no click behind it, as
             // Accessibility would press it: ignored.

@@ -92,12 +92,24 @@ extension Browser {
         }
     }
 
+    /// A tab wherever it is: in the row on screen, or in the row of a space
+    /// parked since — where a coding agent's tabs go when you go to another
+    /// space, and are still its to close (AgentControl).
+    func closeAnywhere(_ tab: Tab) {
+        if tabs.contains(where: { $0 === tab }) {
+            close(tab)
+        } else {
+            closeParked(tab)
+        }
+    }
+
     /// A tab of a space not on screen: out of its row, and the row written.
     /// It isn't offered to ⇧⌘T, which would reopen it in the space on screen
     /// with that space's sign-ins; History still has it.
     private func closeParked(_ tab: Tab) {
         guard let space = parked.first(where: { $0.value.tabs.contains { $0 === tab } })?.key,
               var row = parked[space] else { return }
+        AgentControl.shared.closed(tab)
         row.tabs.removeAll { $0 === tab }
         row.splits = row.splits.filter { Browser.holds($0, in: row.tabs) }
         if row.active == tab.id {

@@ -81,12 +81,52 @@ class Page(BaseHTTPRequestHandler):
                 function (e) { say('where', 'denied' + e.code); });
             </script>"""
         elif url.path == "/frames":
+            # A closed root with a field in it, and one with only text, and
+            # empty overlays and thumbnails, which were blacked out as if
+            # each might hold a closed root.
             body = """<!doctype html><title>frames</title>
               <label>Password <input type=password value="frame-secret"></label>
               <iframe srcdoc="<p>inside</p>" style="width:200px;height:80px"></iframe>
-              <shut-thing style="display:block;width:100px;height:30px"></shut-thing>
+              <shut-thing style="display:block;width:200px;height:30px"></shut-thing>
+              <shut-text style="display:block;width:200px;height:30px"></shut-text>
+              <div style="position:relative;width:240px;height:28px"><span>Frame 1</span>
+                <div style="position:absolute;inset:0"></div></div>
+              <div style="width:160px;height:90px;background:linear-gradient(red,blue)"></div>
               <script>customElements.define('shut-thing', class extends HTMLElement {
-                constructor() { super(); this.attachShadow({ mode: 'closed' }).innerHTML = '<b>hidden</b>'; } });</script>"""
+                constructor() { super(); this.attachShadow({ mode: 'closed' }).innerHTML = '<input value="4242">'; } });
+              customElements.define('shut-text', class extends HTMLElement {
+                constructor() { super(); this.attachShadow({ mode: 'closed' }).innerHTML = '<b>shown</b>'; } });</script>"""
+        elif url.path == "/canvas":
+            # A canvas app: a point clicked, then keys to what it focused.
+            body = """<!doctype html><title>canvas</title><body style="margin:0">
+              <canvas id=c width=300 height=150 style="display:block"></canvas><script>
+              var c = document.getElementById('c'); c.tabIndex = 0;
+              c.addEventListener('mousedown', function (e) { c.focus(); document.title = 'clicked ' + e.offsetX + ',' + e.offsetY; });
+              c.addEventListener('keydown', function (e) { document.title = 'key ' + e.key; });
+              </script>"""
+        elif url.path == "/push":
+            # A selection that changes the address a moment after the click.
+            body = """<!doctype html><title>push</title><button id=b>Select</button><script>
+              document.getElementById('b').onclick = function () {
+                setTimeout(function () { history.pushState({}, '', '/push?node=2'); }, 400); };
+              </script>"""
+        elif url.path == "/anim":
+            # Frames drawn, as a WebGL app's canvas counts on, in a tab of the
+            # agent's off every screen.
+            body = """<!doctype html><title>anim</title><p id=f>frames 0</p><script>
+              var n = 0, f = document.getElementById('f');
+              (function tick() { n++; f.textContent = 'frames ' + n + ' ' + document.visibilityState; requestAnimationFrame(tick); })();
+              </script>"""
+        elif url.path == "/spa":
+            body = """<!doctype html><title>spa</title><p>Loading</p><script>
+              setTimeout(function () { document.body.insertAdjacentHTML('beforeend', '<h2>Properties</h2>'); }, 1500);
+              </script>"""
+        elif url.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/done?name=moved")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         else:
             body = FORM
         data = body.encode()
@@ -342,6 +382,8 @@ def main():
         for sel in ("input[value='hunter2-secret']", '[va\\lue^="h"]', '[v\\61lue^="h"]', "input:placeholder-shown"):
             x, err = a.tool("wait_for", page=page, selector=sel, timeout=1)
             t.ok(f"H1: no selector {sel}", err and code(x) == "bad_condition", x)
+        x, err = a.tool("wait_for", page=page, selector="form button", timeout=2)
+        t.ok("a plain selector is waited on", not err and x.get("met") is True, x)
         link = node(again, "link", "A file")
         x, err = a.tool("click", element=link["element"]) if link else ({}, True)
         t.ok("a link to a file goes nowhere", not err and not x.get("navigated") and x["url"].endswith("/form"), x)
@@ -379,13 +421,62 @@ def main():
         st = sv.cmd({"do": "probe"})
         t.ok("M1: no question raised for it", st.get("asking", "") == "", st.get("asking"))
 
-        # ---- M2: frames and closed roots blacked out
+        # ---- M2: frames and closed roots blacked out, and nothing else
         x, err = a.tool("open_tab", url=f"{BASE}/frames")
         shot, err = a.tool("screenshot", page=x.get("page"))
         about = json.loads(next((c["text"] for c in shot if c["type"] == "text"), "{}")) if not err else {}
-        t.ok("M2: the password, the frame and the closed root blacked out", about.get("blackedOut") == 3, about)
+        why = about.get("why", {})
+        t.ok("M2: the password, the frame and the closed root's field blacked out", about.get("blackedOut") == 3
+             and why.get("password field") == 1 and why.get("frame") == 1, about)
+        t.ok("M2: the closed root looked into, not guessed at (macOS 15.4+)",
+             why.get("field in a closed shadow root") == 1 and "may hold a closed shadow root" not in why, why)
+        t.ok("and each said why, with its box", len(about.get("masked", [])) == 3
+             and all(len(m.get("box", [])) == 4 for m in about["masked"]), about.get("masked"))
         a.tool("close_tab", page=x.get("page"))
         a.tool("close_tab", page=perm)
+
+        # ---- its own tab, off every screen, drawn while it works with it
+        x, err = a.tool("open_tab", url=f"{BASE}/anim")
+        anim = x.get("page")
+        x, err = a.tool("wait_for", page=anim, text="frames 60", timeout=5)
+        t.ok("animation frames run in its tab behind yours", not err and x.get("met") is True, x)
+        read_, _ = a.tool("read_page", page=anim)
+        t.ok("and the page counts as seen", "visible" in read_.get("text", ""), read_.get("text"))
+        a.tool("close_tab", page=anim)
+
+        # ---- a point on a canvas clicked, and keys reaching what it focused
+        x, err = a.tool("open_tab", url=f"{BASE}/canvas")
+        canvas = x.get("page")
+        x, err = a.tool("click", page=canvas, x=40, y=30)
+        t.ok("a point clicked", not err and x.get("page") == canvas, x)
+        x, err = a.tool("wait_for", page=canvas, title="clicked 40,30", timeout=3)
+        t.ok("where it was asked for", not err and x.get("met") is True, x)
+        a.tool("press", page=canvas, key="a")
+        x, err = a.tool("wait_for", page=canvas, title="key a", timeout=3)
+        t.ok("and a key goes to what the click focused", not err and x.get("met") is True, x)
+        x, err = a.tool("click", page=canvas, x=4000, y=30)
+        t.ok("a point off the page isn't clicked", err and code(x) == "out_of_view", x)
+        a.tool("close_tab", page=canvas)
+
+        # ---- an address the page changes a moment after the click
+        x, err = a.tool("open_tab", url=f"{BASE}/push")
+        push = x.get("page")
+        read_, _ = a.tool("read_page", page=push)
+        x, err = a.tool("click", element=node(read_, "button", "Select")["element"])
+        t.ok("a click waits for the page's pushState", not err and x.get("navigated") is True
+             and x.get("url", "").endswith("/push?node=2"), x)
+        a.tool("close_tab", page=push)
+
+        # ---- a single-page app: loaded is not drawn
+        x, err = a.tool("open_tab", url=f"{BASE}/spa", wait_for={"text": "Properties"})
+        t.ok("open_tab waits for what the page shows once drawn", not err and x.get("met") is True and x.get("page"), x)
+        spa = x.get("page")
+        x, err = a.tool("navigate", page=spa, url=f"{BASE}/spa", wait_for={"text": "never shown"}, timeout=2)
+        t.ok("not shown in time: the page handle back, met false", not err and x.get("met") is False
+             and x.get("timeout") is True and x.get("page") == spa, x)
+        x, err = a.tool("navigate", page=spa, url=f"{BASE}/redirect")
+        t.ok("a redirect is said", not err and x.get("redirected") is True and "/done" in x.get("url", ""), x)
+        a.tool("close_tab", page=spa)
 
         # ---- L6: the bench never reaches an agent's tab
         agent_tab = next(x["id"] for x in sv.cmd({"do": "tabs"})["tabs"] if x["url"].startswith(BASE + "/done"))
@@ -681,6 +772,53 @@ def main():
             pass
         finally:
             subprocess.run(["rm", "-rf", folder])
+
+        # ---- let go while quiet: its tabs kept for it, handles and all
+        time.sleep(11)
+        r = Client("resumer"); clients.append(r)
+        n = r.send("tools/call", {"name": "open_tab", "arguments": {"url": f"{BASE}/form"}})
+        t.ok("resume: asked", until(lambda: agents().get("state") == "asking"), agents())
+        agents("allow")
+        opened, err = said("open_tab", {}, r.answer(n))
+        kept = opened.get("page")
+        t.ok("resume: its tab", not err and kept, opened)
+        agents("idle", after=1, letGo=3)
+        t.ok("resume: let go when quiet", until(lambda: agents().get("connected") is False, 8), agents())
+        t.ok("resume: its tab kept for it, not handed to you", agents().get("held") == 1, agents())
+        n = r.send("tools/call", {"name": "read_page", "arguments": {"page": kept}})
+        t.ok("resume: asked again", until(lambda: agents().get("state") == "asking", 5), agents())
+        agents("allow")
+        read, err = said("read_page", {}, r.answer(n))
+        t.ok("resume: the handle it had names its tab again", not err and read.get("title") == "form", read)
+        listed, _ = r.tool("list_tabs")
+        t.ok("resume: its own again", [p["page"] for p in listed.get("tabs", []) if p.get("mine")] == [kept], listed)
+        t.ok("resume: nothing kept any more", agents().get("held") == 0, agents())
+        form_tabs = lambda: [x for x in sv.cmd({"do": "tabs"})["tabs"] if x.get("bench") and x["url"].endswith("/form")]
+        # Never taken back: closed, since you never looked at it.
+        agents("idle", after=1, letGo=3, keep=2)
+        t.ok("keep: let go again", until(lambda: agents().get("connected") is False, 8), agents())
+        t.ok("keep: kept a while", agents().get("held") == 1 and form_tabs(), agents())
+        t.ok("keep: closed once the time is up, never looked at", until(lambda: not form_tabs(), 8), form_tabs())
+        agents("idle")
+        r.close()
+
+        # ---- at most sixteen tabs, and closed on its way out if it says so
+        time.sleep(1)
+        q = Client("capped"); clients.append(q)
+        n = q.send("tools/call", {"name": "open_tab", "arguments": {"url": f"{BASE}/done?name=cap0"}})
+        t.ok("cap: asked", until(lambda: agents().get("state") == "asking"), agents())
+        agents("allow")
+        said("open_tab", {}, q.answer(n))
+        for i in range(1, 16):
+            q.tool("open_tab", url=f"{BASE}/done?name=cap{i}")
+        x, err = q.tool("open_tab", url=f"{BASE}/done?name=cap16")
+        t.ok("cap: the seventeenth is refused", err and code(x) == "too_many_tabs", x)
+        capped = lambda: [x for x in sv.cmd({"do": "tabs"})["tabs"] if "name=cap" in x["url"]]
+        t.ok("cap: sixteen open", len(capped()) == 16, len(capped()))
+        x, err = q.tool("disconnect", close_tabs=True)
+        t.ok("close_tabs: disconnected", not err and x.get("disconnected") is True, x)
+        t.ok("close_tabs: and its tabs closed", until(lambda: not capped(), 5), capped())
+        q.close()
 
         # ---- L4: search-mcp won't speak to a socket that isn't Search's
         fake_world = f"agent-fake-{os.getpid()}"

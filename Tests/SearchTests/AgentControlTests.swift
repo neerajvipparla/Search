@@ -153,20 +153,29 @@ final class AgentControlTests: XCTestCase {
         }
     }
 
-    // H1: no CSS of the agent's, escaped or not; on your tabs, only the
-    // address and title, matched against the address with its secrets out.
-    func testNoSelectorsAtAll() {
+    // H1: no CSS of the agent's that can look at a value, escaped or not —
+    // only tag names, ids and classes; on your tabs, only the address and
+    // title, matched against the address with its secrets out.
+    func testOnlyPlainSelectors() {
         for selector in ["input[value^='a']", #"[va\lue^="a"]"#, #"[v\61lue^="a"]"#, "input:placeholder-shown",
-                         "input:invalid", "input:autofill", "#done"] {
+                         "input:invalid", "input:autofill", "a:has(input)", "#a\\:b", "'x'", "", "   ",
+                         "input[type=password]", "div::before", String(repeating: "a", count: 201)] {
             guard case .failure(let refusal) = AgentRules.condition(["selector": selector], own: true) else {
                 return XCTFail("took \(selector)")
             }
             XCTAssertEqual(refusal.code, "bad_condition")
         }
+        guard case .failure = AgentRules.condition(["selector": 3], own: true) else { return XCTFail("a number") }
+        for selector in ["canvas", "#done", "#root .toolbar > button", "div.a, span.b", "ul li + li", "main ~ *"] {
+            guard case .success(let made) = AgentRules.condition(["selector": selector], own: true) else {
+                return XCTFail("refused \(selector)")
+            }
+            XCTAssertEqual(made.page["selector"] as? String, selector)
+        }
         guard case .success(let own) = AgentRules.condition(["text": "Hello", "role": "button", "name": "Send"], own: true)
         else { return XCTFail("text, role and name, on its own tab") }
         XCTAssertEqual(own.page.count, 3)
-        for key in ["text", "role", "name"] {
+        for key in ["text", "role", "name", "selector"] {
             guard case .failure = AgentRules.condition([key: "x"], own: false) else { return XCTFail("\(key) on your tab") }
         }
         guard case .success(let yours) = AgentRules.condition(["url": "/done", "title": "done"], own: false)
@@ -283,8 +292,8 @@ final class AgentControlTests: XCTestCase {
         return web
     }
 
-    private func run(_ web: WKWebView, _ script: String) async throws -> [String: Any] {
-        let value = try await web.evaluateJavaScript(script, contentWorld: Web.world)
+    private func run(_ web: WKWebView, _ script: String, in world: WKContentWorld = Web.world) async throws -> [String: Any] {
+        let value = try await web.evaluateJavaScript(script, contentWorld: world)
         let text = try XCTUnwrap(value as? String)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     }
@@ -448,6 +457,143 @@ final class AgentControlTests: XCTestCase {
         let boxes = try await run(web, PageScripts.secrets)
         // Two frames, the embed, the closed root's host, the open root's password.
         XCTAssertEqual((boxes["boxes"] as? [[Double]])?.count, 5, "\(boxes)")
+        XCTAssertEqual(boxes["why"] as? [String], ["frame", "frame", "embed", "may hold a closed shadow root", "password field"])
+        // Where closed roots can be looked into, no guess: what is in the
+        // closed one is found there instead, its field.
+        let open = try await run(web, PageScripts.secrets(guess: false))
+        XCTAssertEqual(open["why"] as? [String], ["frame", "frame", "embed", "password field"])
+        let world = try XCTUnwrap(PageRoom.closedWorld, "macOS 15.4 and later look into closed roots")
+        let closed = try await run(web, PageScripts.closedHidden(key: "__testClosed"), in: world)
+        XCTAssertEqual(closed["why"] as? [String], ["field in a closed shadow root"])
+        _ = try await run(web, PageScripts.shown(key: "__testClosed"), in: world)
+    }
+
+    // The guess's cost (a Figma screenshot with a hundred black boxes): the
+    // empty overlays, icons and thumbnails of an ordinary page, none of them
+    // a closed root, are blacked out by the guess and by nothing else.
+    func testOrdinaryEmptyElementsAreSeen() async throws {
+        let web = try await page("""
+            <!doctype html><title>layers</title>
+            <div class=row style="position:relative;width:240px;height:28px"><span>Frame 1</span>
+              <div class=hover style="position:absolute;inset:0"></div></div>
+            <div class=thumb style="width:160px;height:90px;background:linear-gradient(red,blue)"></div>
+            <icon-glyph style="display:block;width:16px;height:16px"></icon-glyph>
+            <text-box style="display:block;width:200px;height:30px"></text-box>
+            <script>customElements.define('text-box', class extends HTMLElement {
+              constructor() { super(); this.attachShadow({ mode: 'closed' }).innerHTML = '<b>shown as text</b>'; } });</script>
+            """)
+        defer { web.removeFromSuperview() }
+        let guessed = try await run(web, PageScripts.secrets)
+        XCTAssertEqual((guessed["boxes"] as? [[Double]])?.count, 4, "the guess takes every one: \(guessed)")
+        let open = try await run(web, PageScripts.secrets(guess: false))
+        XCTAssertEqual((open["boxes"] as? [[Double]])?.count, 0, "\(open)")
+        let world = try XCTUnwrap(PageRoom.closedWorld)
+        let closed = try await run(web, PageScripts.closedHidden(key: "__testClosed"), in: world)
+        XCTAssertEqual((closed["boxes"] as? [[Double]])?.count, 0, "text in a closed root is shown, as text anywhere is: \(closed)")
+        _ = try await run(web, PageScripts.shown(key: "__testClosed"), in: world)
+    }
+
+    // A closed root's fields, nested roots and all, hidden for the picture
+    // in the world that sees them, and put back.
+    func testClosedRootFieldsHiddenAndPutBack() async throws {
+        let web = try await page("""
+            <!doctype html><title>closed</title>
+            <pay-box id=host style="display:block;width:300px;height:80px"></pay-box>
+            <script>
+              var root = document.getElementById('host').attachShadow({ mode: 'closed' });
+              root.innerHTML = '<p>Card</p><input id=num value="4242424242424242"><inner-box></inner-box>';
+              root.querySelector('inner-box').attachShadow({ mode: 'open' }).innerHTML = '<textarea>note</textarea>';
+              window.peek = function () { return getComputedStyle(root.getElementById('num')).opacity; };
+            </script>
+            """)
+        defer { web.removeFromSuperview() }
+        let world = try XCTUnwrap(PageRoom.closedWorld)
+        let hidden = try await run(web, PageScripts.closedHidden(key: "__testClosed"), in: world)
+        XCTAssertEqual(hidden["why"] as? [String], ["field in a closed shadow root", "field in a closed shadow root"])
+        let during = try await web.evaluateJavaScript("peek()") as? String
+        XCTAssertEqual(during, "0")
+        _ = try await run(web, PageScripts.shown(key: "__testClosed"), in: world)
+        let after = try await web.evaluateJavaScript("peek()") as? String
+        XCTAssertEqual(after, "1")
+    }
+
+    // A point clicked is looked at first: never into a frame, never a file field.
+    func testWhatIsAtAPoint() async throws {
+        let web = try await page("""
+            <!doctype html><body style="margin:0">
+            <canvas id=c width=200 height=100 style="display:block"></canvas>
+            <iframe srcdoc="<p>inside</p>" style="display:block;border:0;width:200px;height:100px"></iframe>
+            <input type=file style="display:block;width:200px;height:40px">
+            """)
+        defer { web.removeFromSuperview() }
+        let canvas = try await run(web, PageScripts.point(x: 50, y: 50))
+        XCTAssertEqual(canvas["at"] as? [Double], [50, 50], "\(canvas)")
+        let frame = try await run(web, PageScripts.point(x: 50, y: 150))
+        XCTAssertEqual(frame["error"] as? String, "in_frame")
+        let file = try await run(web, PageScripts.point(x: 50, y: 220))
+        XCTAssertEqual(file["error"] as? String, "file_input")
+        let outside = try await run(web, PageScripts.point(x: 5000, y: 50))
+        XCTAssertEqual(outside["error"] as? String, "out_of_view")
+    }
+
+    // Issue 4: a page in the room off every screen is taken for covered —
+    // hidden, no animation frames — until an agent works with it.
+    func testPagesInTheRoomDrawWhileWanted() async throws {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = PageView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration)
+        let room = PageRoom.shared.made()
+        room.orderBack(nil)
+        room.contentView?.addSubview(web)
+        defer { web.removeFromSuperview() }
+        web.loadHTMLString("""
+            <!doctype html><canvas></canvas><script>
+            window.frames_ = 0; (function tick() { frames_++; requestAnimationFrame(tick); })();
+            </script>
+            """, baseURL: URL(string: "https://agent-draw.invalid/"))
+        for _ in 0..<100 where web.isLoading || web.url == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        func frames(over seconds: Double) async throws -> (Int, String) {
+            let before = try await web.evaluateJavaScript("frames_") as? Int ?? 0
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            let after = try await web.evaluateJavaScript("frames_") as? Int ?? 0
+            let seen = try await web.evaluateJavaScript("document.visibilityState") as? String ?? ""
+            return (after - before, seen)
+        }
+        web.drawWanted = true
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let (drawing, shown) = try await frames(over: 1)
+        XCTAssertEqual(shown, "visible")
+        XCTAssertGreaterThan(drawing, 20, "frames while wanted")
+        web.drawWanted = false
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let (resting, hidden) = try await frames(over: 1)
+        XCTAssertEqual(hidden, "hidden", "throttled again once nobody works with it")
+        XCTAssertLessThan(resting, 5)
+        // Taken out of the room, WebKit's own rule is back for it.
+        web.drawWanted = true
+        web.removeFromSuperview()
+        let elsewhere = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 800, height: 600), styleMask: [.borderless],
+                                 backing: .buffered, defer: false)
+        elsewhere.isReleasedWhenClosed = false
+        elsewhere.orderBack(nil)
+        defer { elsewhere.orderOut(nil) }
+        elsewhere.contentView?.addSubview(web)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let (_, away) = try await frames(over: 0.5)
+        XCTAssertEqual(away, "hidden", "only in the room")
+    }
+
+    func testLanesAndRedirects() {
+        XCTAssertNil(AgentControl.lane(of: ["do": "open", "url": "https://a.test"]))
+        XCTAssertNil(AgentControl.lane(of: ["do": "tabs"]))
+        XCTAssertEqual(AgentControl.lane(of: ["do": "read", "page": "pA_1"]), "pA_1")
+        XCTAssertEqual(AgentControl.lane(of: ["do": "click", "element": "pA_1.s3.e12"]), "pA_1")
+        XCTAssertEqual(AgentControl.lane(of: ["do": "click", "page": "pA_2", "x": 1, "y": 2]), "pA_2")
+        XCTAssertEqual(AgentControl.lane(of: ["do": "read"]), "")
+        let asked = URL(string: "https://www.figma.com/design/KEY/File?node-id=1-2")!
+        XCTAssertTrue(AgentControl.same(URL(string: "https://www.figma.com/design/KEY/File?node-id=1-2&t=x")!, asked))
+        XCTAssertTrue(AgentControl.same(URL(string: "https://WWW.figma.com/design/KEY/File/")!, asked))
+        XCTAssertFalse(AgentControl.same(URL(string: "https://www.figma.com/files/recents")!, asked))
     }
 
     // Low 9: a closed root on a standard element, up to a widget's size.

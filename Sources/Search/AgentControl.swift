@@ -24,12 +24,19 @@ import WebKit
 // you ticked "Always allow" for it: then it is let in without asking while
 // the program that started it still passes the code signature remembered,
 // and it gives the same name (AgentTrust) — still with Stop, "allowed
-// automatically". One agent at a time; after Don't Allow, Stop, or
+// automatically". Up to eight agents at a time; after Don't Allow, Stop, or
 // a question left unanswered, nobody asks again for a few seconds, so a
 // client can't bury you in questions.
 //
+// A connection lost without Stop or goodbye — let go after five quiet
+// minutes, or its helper started again by its client — keeps its tabs for
+// half an hour (AgentHold): the next connection with the token this one
+// was given takes them back, handles and all, once it is allowed. Never
+// taken back, the tabs you looked at are yours and the rest close.
+//
 // It works in tabs of its own: opened at the end of your row, never
-// selected for you, never in your session, never a script's (the bench's).
+// selected for you, never in your session, never a script's (the bench's),
+// at most sixteen at once, drawn off screen while it works with them.
 // Your own tabs it can list and read only if you ticked "Let it see my open
 // tabs", and it never clicks, types or goes anywhere in them, and waits on
 // nothing in them but their address and title. Private tabs it never sees.
@@ -202,14 +209,16 @@ enum AgentRules {
     }
 
     /// What wait_for waits on: text in the page, a control by role and
-    /// name, the address or the title. Never a CSS selector: attribute
-    /// selectors (escaped any way CSS allows), :placeholder-shown, :invalid
-    /// or :autofill can each be made to answer what a field holds, a letter
-    /// at a time. On one of your tabs, only its address and title. The
-    /// address and title are checked here, against the address as the agent
-    /// is given it (`url`, with secrets taken out of it), never in the page.
+    /// name, a visible element by a plain selector, the address or the
+    /// title. Never a selector with more than tag names, ids and classes:
+    /// attribute selectors (escaped any way CSS allows), :placeholder-shown,
+    /// :invalid or :autofill can each be made to answer what a field holds,
+    /// a letter at a time. On one of your tabs, only its address and title.
+    /// The address and title are checked here, against the address as the
+    /// agent is given it (`url`, with secrets taken out of it), never in
+    /// the page.
     struct Condition {
-        /// For PageScripts.check: text, role, name.
+        /// For PageScripts.check: text, role, name, selector.
         var page: [String: Any] = [:]
         var url: String?
         var title: String?
@@ -224,13 +233,28 @@ enum AgentRules {
         }
     }
 
+    /// A selector made of tag names, #ids, .classes and the combinators
+    /// between them, and nothing that could look at a value: no brackets,
+    /// colons, escapes or quotes.
+    nonisolated static func plainSelector(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.count <= 200 else { return false }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            (scalar.isASCII && CharacterSet.alphanumerics.contains(scalar)) || "-_#.>+~,* ".unicodeScalars.contains(scalar)
+        }
+    }
+
     static func condition(_ request: [String: Any], own: Bool) -> Result<Condition, AgentRefusal> {
-        if request["selector"] != nil {
-            return .failure(AgentRefusal(code: "bad_condition", message: "wait_for takes no selector",
-                                         hint: "Wait for text, a role and name, the url or the title."))
+        if let selector = request["selector"] {
+            guard let text = selector as? String, plainSelector(text) else {
+                return .failure(AgentRefusal(
+                    code: "bad_condition",
+                    message: "Only plain selectors: tag names, #id and .class, with spaces, >, + or ~ between",
+                    hint: "No [attributes], :pseudo-classes, escapes or quotes: they can read what a field holds."))
+            }
         }
         var out = Condition()
-        for key in ["text", "role", "name"] {
+        for key in ["text", "role", "name", "selector"] {
             guard let value = request[key] as? String else { continue }
             guard own else {
                 return .failure(AgentRefusal(code: "bad_condition", message: "On the person's tab, only url and title",
@@ -440,7 +464,13 @@ final class AgentSession: ObservableObject, Identifiable {
     fileprivate var closing: NSObjectProtocol?
     fileprivate var bytes = Data()
     fileprivate var inbox: [[String: Any]] = []
-    fileprivate var working = false
+    /// Requests in hand: one at a time on each page (its lane), a few pages
+    /// at once, so a page that is slow to load never holds another's.
+    fileprivate var inFlight = 0
+    fileprivate var lanes: Set<String> = []
+    /// Its hello in hand: nothing else is looked at until it is answered.
+    fileprivate var greeting = false
+    fileprivate var working: Bool { inFlight > 0 }
     fileprivate var watch: Timer?
     @Published fileprivate(set) var networkAsking = false
     fileprivate var networkAllowed = false
@@ -454,9 +484,24 @@ final class AgentSession: ObservableObject, Identifiable {
     fileprivate var pages: [String: Tab.ID] = [:]
     /// The tabs it opened, and the ones those opened.
     fileprivate(set) var own: Set<Tab.ID> = []
+    /// When each of its own tabs was opened: one you looked at since is
+    /// yours to keep if it never comes back for it (AgentHold).
+    fileprivate var born: [Tab.ID: Date] = [:]
+    /// When it last worked with each tab: drawn off screen until a while
+    /// after (PageRoom.draw).
+    fileprivate var used: [Tab.ID: Date] = [:]
     /// p1 → the number of its last read.
     fileprivate var snaps: [String: Int] = [:]
-    private var counter = 0
+    /// What its page handles start with, and how many it has made: a
+    /// connection that takes its tabs back takes these too, so the handles
+    /// it held before go on naming the same tabs.
+    fileprivate var prefix = ""
+    fileprivate var counter = 0
+    /// Given at hello: what its helper hands back, connecting again after
+    /// a connection lost without Stop or goodbye, to take its tabs back.
+    fileprivate var resumeToken = ""
+    /// The token it handed back at hello, if any.
+    fileprivate var resumeAsked: String?
     weak var allowButton: NSView?
     weak var refuseButton: NSView?
     weak var tabsBox: NSView?
@@ -466,12 +511,13 @@ final class AgentSession: ObservableObject, Identifiable {
     fileprivate init(fd: Int32, program: String) {
         self.fd = fd
         self.program = program
+        prefix = id.uuidString
     }
 
     fileprivate func handle(for tab: Tab) -> String {
         if let found = pages.first(where: { $0.value == tab.id }) { return found.key }
         counter += 1
-        let handle = "p\(id.uuidString)_\(counter)"
+        let handle = "p\(prefix)_\(counter)"
         pages[handle] = tab.id
         return handle
     }
@@ -480,6 +526,21 @@ final class AgentSession: ObservableObject, Identifiable {
         pages[handle] = nil
         snaps[handle] = nil
     }
+}
+
+/// The tabs of a connection lost without Stop or goodbye, kept for the
+/// same agent — the one with its token — to take back with their handles.
+/// Nobody else may list, read or use them meanwhile; `owners` still names
+/// the connection that had them (`keeper`).
+private struct AgentHold {
+    let keeper: UUID
+    let prefix: String
+    let counter: Int
+    let pages: [String: Tab.ID]
+    let snaps: [String: Int]
+    var own: Set<Tab.ID>
+    let born: [Tab.ID: Date]
+    weak var browser: Browser?
 }
 
 // MARK: - the listener
@@ -503,8 +564,28 @@ final class AgentControl: ObservableObject {
     /// its tab's dot goes…
     static let idle: TimeInterval = 8
     /// …and for this long, let go: a client still running asks again (or is
-    /// let in again, if remembered) on its next request.
+    /// let in again, if remembered) on its next request, and takes its tabs
+    /// back with its token.
     static let letGo: TimeInterval = 300
+    /// The tabs of a connection lost without Stop or goodbye, kept this
+    /// long for the same agent to take back (AgentHold).
+    static let keep: TimeInterval = 30 * 60
+    /// The longest one request waits on a page — a load, a condition, a
+    /// click's navigation — and the longest before any request is answered.
+    /// MCP clients give a tool call a minute (-32001 past it); the helper
+    /// gives up at 55 s, so Search always answers before both.
+    static let longest: TimeInterval = 45
+    static let answerWithin: TimeInterval = 50
+    /// Requests one agent has in hand at once, each on a page of its own.
+    static let atOnce = 6
+    /// Tabs one agent may have open at once: the person's browser is not
+    /// its to fill with heavy pages it can't close.
+    static let tabsAtOnce = 16
+    /// A page of its own is drawn off screen until this long after it last
+    /// worked with it, and then throttled as any page out of sight is.
+    static let drawFor: TimeInterval = 60
+    /// How long a script of Search's waits for a busy page to answer.
+    static let pageAnswer: TimeInterval = 20
     /// Where the element lists live in each page, apart from the bench's.
     private static let key = "__searchAgent"
 
@@ -512,7 +593,10 @@ final class AgentControl: ObservableObject {
     /// also determines which consent question is shown first in a window.
     @Published private(set) var sessions: [UUID: AgentSession] = [:]
     private var order: [UUID] = []
+    /// Which connection a tab is the agent's of: a live one, or one whose
+    /// tabs are kept for it (`holds`, by token).
     private var owners: [Tab.ID: UUID] = [:]
+    private var holds: [String: AgentHold] = [:]
     var session: AgentSession? {
         orderedSessions.filter { $0.consent.state == .asking || $0.networkAsking }
             .min { $0.queuedUptime < $1.queuedUptime } ?? orderedSessions.first
@@ -528,10 +612,18 @@ final class AgentControl: ObservableObject {
         owners[tab].flatMap { sessions[$0] }
     }
     /// A tab it may work in as its own: its own, or one of yours once let
-    /// in without asking (AgentConsent.usesTabs). Never another agent's.
+    /// in without asking (AgentConsent.usesTabs). Never another agent's,
+    /// nor one kept for an agent that lost its connection.
     private func usable(_ tab: Tab, by session: AgentSession) -> Bool {
-        let owner = owner(of: tab.id)
-        return owner === session || (owner == nil && session.consent.usesTabs)
+        owner(of: tab.id) === session || (owners[tab.id] == nil && session.consent.usesTabs)
+    }
+    /// Every tab of a window, in every space's row: the person going to
+    /// another space parks the agent's tabs with the space they were in,
+    /// and they are still its own.
+    private func rows(_ browser: Browser) -> [Tab] { browser.tabs + browser.parkedTabs }
+    private func has(_ browser: Browser?, _ tab: Tab) -> Bool {
+        guard let browser else { return false }
+        return browser.tabs.contains { $0.id == tab.id } || browser.parkedTabs.contains { $0.id == tab.id }
     }
     private(set) var running = false
     private var listener: Int32 = -1
@@ -607,6 +699,7 @@ final class AgentControl: ObservableObject {
 
     func stop() {
         for session in orderedSessions { end(session, "the setting was turned off") }
+        for token in Array(holds.keys) { release(token, closing: false) }
         guard running else { return }
         accepting?.cancel()
         accepting = nil
@@ -710,14 +803,20 @@ final class AgentControl: ObservableObject {
             let line = session.bytes[session.bytes.startIndex..<newline]
             session.bytes = Data(session.bytes[session.bytes.index(after: newline)...])
             guard !line.isEmpty else { continue }
-            guard let request = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            guard var request = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
                 say(AgentRefusal(code: "bad_request", message: "Not a JSON object").said, to: session)
                 continue
             }
+            // Its answer comes within answerWithin of now, however long it
+            // waits behind the requests before it.
+            request[Self.arrived] = ProcessInfo.processInfo.systemUptime
             session.inbox.append(request)
         }
         pump(session)
     }
+
+    private static let arrived = " arrived"
+    private static let budget = " budget"
 
     private func say(_ answer: [String: Any], to session: AgentSession) {
         guard contains(session) else { return }
@@ -770,31 +869,70 @@ final class AgentControl: ObservableObject {
         _ = out.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
     }
 
-    /// The next request, once the one before has its answer, at the pace.
-    private func pump(_ session: AgentSession) {
-        guard contains(session), !session.working, let request = session.inbox.first else { return }
-        let verb = request["do"] as? String ?? ""
-        switch session.consent.verdict(for: verb) {
-        case .wait:
-            return
-        case .refuse(let code):
-            session.inbox.removeFirst()
-            say(reply(AgentRefusal(code: code, message: refusalText(code)).said, to: request), to: session)
-            Self.log.notice("\(verb, privacy: .public) refused: \(code, privacy: .public)")
-            pump(session)
-            return
-        case .go:
-            break
+    /// Which requests wait for which: those on one page in the order they
+    /// came, those on different pages side by side. A new tab and the list
+    /// of tabs wait for nothing.
+    nonisolated static func lane(of request: [String: Any]) -> String? {
+        switch request["do"] as? String ?? "" {
+        case "tabs", "status", "bye", "open": return nil
+        default:
+            if let page = request["page"] as? String, !page.isEmpty { return page }
+            if let element = request["element"] as? String {
+                return element.split(separator: ".").first.map(String.init) ?? ""
+            }
+            return ""
         }
-        session.inbox.removeFirst()
-        session.working = true
-        if verb != "hello" {
+    }
+
+    /// The next requests whose pages aren't busy, a few at a time, at the
+    /// pace. Nothing passes the question, and nothing goes alongside hello.
+    private func pump(_ session: AgentSession) {
+        guard contains(session), !session.greeting else { return }
+        var index = 0
+        while contains(session), index < session.inbox.count {
+            let request = session.inbox[index]
+            let verb = request["do"] as? String ?? ""
+            switch session.consent.verdict(for: verb) {
+            case .wait:
+                return
+            case .refuse(let code):
+                session.inbox.remove(at: index)
+                say(reply(AgentRefusal(code: code, message: refusalText(code)).said, to: request), to: session)
+                Self.log.notice("\(verb, privacy: .public) refused: \(code, privacy: .public)")
+                continue
+            case .go:
+                break
+            }
+            if verb == "hello" {
+                guard !session.working else { return }
+                session.inbox.remove(at: index)
+                start(request, verb: verb, lane: nil, in: session)
+                return
+            }
+            let lane = Self.lane(of: request)
+            if let lane, session.lanes.contains(lane) {
+                index += 1
+                continue
+            }
+            guard session.inFlight < Self.atOnce else { return }
+            session.inbox.remove(at: index)
+            start(request, verb: verb, lane: lane, in: session)
+        }
+    }
+
+    private func start(_ request: [String: Any], verb: String, lane: String?, in session: AgentSession) {
+        session.inFlight += 1
+        if let lane { session.lanes.insert(lane) }
+        if verb == "hello" {
+            session.greeting = true
+        } else {
             session.stirred = Date()
             if !session.busy { session.busy = true }
         }
         let delay = verb == "hello" ? 0 : session.pace.delay(at: ProcessInfo.processInfo.systemUptime)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak session] in
             guard let self, let session, self.contains(session) else { return }
+            var request = request
             var answered = false
             let answer: ([String: Any]) -> Void = { [weak self, weak session] out in
                 guard !answered, let self, let session else { return }
@@ -802,21 +940,39 @@ final class AgentControl: ObservableObject {
                 let code = ((out["error"] as? [String: Any])?["code"] as? String) ?? "ok"
                 Self.log.notice("\(verb, privacy: .public) \(request["page"] as? String ?? request["element"] as? String ?? "", privacy: .public) \(code, privacy: .public)")
                 self.say(self.reply(out, to: request), to: session)
-                session.working = false
+                session.inFlight -= 1
+                if let lane { session.lanes.remove(lane) }
+                if verb == "hello" { session.greeting = false }
                 session.stirred = Date()
                 self.pump(session)
             }
-            // One answer, always: a page that never replies doesn't hold the
-            // agent, or the next request, for ever. You, answering the
-            // question, are not on a clock.
+            // One answer, always, and in time: a page that never replies
+            // doesn't hold the agent, or the next request, for ever, and a
+            // request that waited behind others on its page has that much
+            // less to wait on. You, answering a question, are not on a clock.
             if verb != "hello" && verb != "network_start" && !(verb == "open" && request["capture_network"] as? Bool == true) {
-                let patience = min(60, (request["timeout"] as? Double ?? 20) + 15)
-                DispatchQueue.main.asyncAfter(deadline: .now() + patience) {
-                    answer(AgentRefusal(code: "no_answer", message: "No answer within \(Int(patience)) s").said)
+                let waited = ProcessInfo.processInfo.systemUptime - (request[Self.arrived] as? Double ?? ProcessInfo.processInfo.systemUptime)
+                let left = Self.answerWithin - waited
+                guard left >= 2 else {
+                    answer(AgentRefusal(code: "busy", message: "It waited \(Int(waited)) s behind your other requests on that page",
+                                        hint: "Call again once they are answered.").said)
+                    return
+                }
+                request[Self.budget] = left - 5
+                DispatchQueue.main.asyncAfter(deadline: .now() + left) {
+                    answer(AgentRefusal(code: "no_answer", message: "Search had no answer within \(Int(left)) s",
+                                        hint: "The page may be busy: call again, or wait_for something it shows.").said)
                 }
             }
             self.run(verb, request, in: session, answer)
         }
+    }
+
+    /// How long a request may wait on its page: what it asked for, or
+    /// `fallback`, never past `longest` or what is left of its time.
+    private static func wait(_ request: [String: Any], _ fallback: Double) -> Double {
+        let asked = (request["timeout"] as? Double) ?? (request["timeout"] as? Int).map(Double.init) ?? fallback
+        return max(0, min(asked, longest, request[budget] as? Double ?? longest))
     }
 
     private func reply(_ out: [String: Any], to request: [String: Any]) -> [String: Any] {
@@ -847,11 +1003,18 @@ final class AgentControl: ObservableObject {
 
     func stopAllSessions() {
         for session in orderedSessions { end(session, "stopped from the window") }
+        // And those kept for an agent to come back to: yours now.
+        for token in Array(holds.keys) { release(token, closing: false) }
     }
+
+    /// Why a connection ended without the agent saying goodbye or you
+    /// stopping it: its tabs are kept for it to take back.
+    private static let lost: Set<String> = ["the connection closed", "idle", "it stopped reading"]
 
     private func end(_ session: AgentSession, _ why: String) {
         guard contains(session) else { return }
         let was = session.consent.state
+        let keeps = was == .allowed && Self.lost.contains(why) && !session.resumeToken.isEmpty && !session.own.isEmpty
         // Stopped, let in without asking or not: never let in again without
         // asking, until you tick "Always allow" for it again in the question.
         if why.hasPrefix("stopped"), was == .allowed {
@@ -868,7 +1031,13 @@ final class AgentControl: ObservableObject {
                                                             webView: capture.web) { _ in }
         }
         session.networkCaptures = [:]
-        for id in session.own { owners[id] = nil }
+        for id in session.used.keys { if let tab = tab(id, in: session.browser) { PageRoom.shared.draw(tab, false) } }
+        session.used = [:]
+        if keeps {
+            hold(session)
+        } else {
+            for id in session.own { owners[id] = nil }
+        }
         session.own = []
         session.consent.end()
         // What was said last goes if the socket takes it now; nothing waits.
@@ -900,6 +1069,101 @@ final class AgentControl: ObservableObject {
     private func live(_ session: AgentSession) -> Bool {
         contains(session) && session.consent.state == .allowed
     }
+
+    private func tab(_ id: Tab.ID, in browser: Browser?) -> Tab? {
+        browser.flatMap { rows($0).first { $0.id == id } }
+    }
+
+    // MARK: tabs kept for an agent that lost its connection
+
+    /// Its tabs, handles and reads kept under its token, out of everyone
+    /// else's reach, until it comes back for them or the time is up.
+    private func hold(_ session: AgentSession) {
+        let token = session.resumeToken, keeper = session.id
+        holds[token] = AgentHold(keeper: keeper, prefix: session.prefix, counter: session.counter,
+                                 pages: session.pages, snaps: session.snaps, own: session.own,
+                                 born: session.born, browser: session.browser)
+        Self.log.notice("kept \(session.own.count, privacy: .public) tabs for \(session.client, privacy: .public) to take back")
+        DispatchQueue.main.asyncAfter(deadline: .now() + (keepForTest ?? Self.keep)) { [weak self] in
+            guard let self, self.holds[token]?.keeper == keeper else { return }
+            self.release(token, closing: true)
+        }
+    }
+
+    /// Kept tabs given up: yours from now on — or, `closing`, closed, all
+    /// but those you have looked at since they opened, which stay yours.
+    private func release(_ token: String, closing: Bool) {
+        guard let hold = holds.removeValue(forKey: token) else { return }
+        var closed = 0
+        for id in hold.own {
+            owners[id] = nil
+            guard closing, let browser = hold.browser, let tab = tab(id, in: browser) else { continue }
+            let looked = browser.visibleTabIDs.contains(id)
+                || tab.touched.timeIntervalSince(hold.born[id] ?? .distantFuture) > 2
+            if !looked {
+                browser.closeAnywhere(tab)
+                closed += 1
+            }
+        }
+        Self.log.notice("tabs kept for an agent given up: \(closed, privacy: .public) closed, \(hold.own.count - closed, privacy: .public) left to you")
+    }
+
+    /// The same agent back — the token its helper was given — once it is
+    /// allowed: its tabs, their handles and its last reads are its own
+    /// again. Returns how many tabs came back. Anything else gets a token
+    /// of its own.
+    private func reclaim(_ session: AgentSession) -> Int {
+        defer { if session.resumeToken.isEmpty { session.resumeToken = Self.newToken() } }
+        guard let asked = session.resumeAsked, !asked.isEmpty else { return 0 }
+        // Its old connection not yet seen to close, though it has: ended now.
+        if let old = sessions.values.first(where: { $0 !== session && $0.resumeToken == asked }), Self.hungUp(old.fd) {
+            end(old, "the connection closed")
+        }
+        guard !sessions.values.contains(where: { $0 !== session && $0.resumeToken == asked }),
+              let hold = holds.removeValue(forKey: asked) else { return 0 }
+        guard let browser = hold.browser, Browsers.all.contains(where: { $0 === browser }) else {
+            for id in hold.own { owners[id] = nil }
+            return 0
+        }
+        // Its tabs' window is where it works, and the one whose closing ends it.
+        if session.browser !== browser {
+            if let closing = session.closing { NotificationCenter.default.removeObserver(closing) }
+            session.browser = browser
+            session.closing = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: browser.window, queue: .main
+            ) { [weak self, weak session] _ in
+                MainActor.assumeIsolated { if let self, let session { self.end(session, "the window closed") } }
+            }
+        }
+        let here = Set(rows(browser).map(\.id))
+        let back = hold.own.intersection(here)
+        for id in hold.own.subtracting(here) { owners[id] = nil }
+        for id in back { owners[id] = session.id }
+        session.own = back
+        session.born = hold.born.filter { back.contains($0.key) }
+        session.prefix = hold.prefix
+        session.counter = hold.counter
+        session.pages = hold.pages.filter { here.contains($0.value) }
+        session.snaps = hold.snaps.filter { session.pages[$0.key] != nil }
+        session.resumeToken = asked
+        Self.log.notice("\(session.client, privacy: .public) took back \(back.count, privacy: .public) tabs")
+        return back.count
+    }
+
+    private static func newToken() -> String {
+        (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    /// Whether the other end of a connection has closed it, though nothing
+    /// has read that yet.
+    private static func hungUp(_ fd: Int32) -> Bool {
+        var byte: UInt8 = 0
+        let count = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        return count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+    }
+
+    /// The bench's, in a test run: a shorter time to keep a lost connection's tabs.
+    var keepForTest: TimeInterval?
 
     // MARK: answering the question
 
@@ -1047,13 +1311,11 @@ final class AgentControl: ObservableObject {
            AgentTrust.shared.remember(client: session.client, launcher: launcher) {
             Self.log.notice("always allowed from now on: \(session.client, privacy: .public), started by \(launcher.identifier, privacy: .public) of team \(launcher.team, privacy: .public)")
         }
-        let hello = session.hello
-        session.hello = nil
         if allow {
-            hello?(["allowed": true, "seesTabs": session.consent.seesTabs])
-            began(session)
-            pump(session)
+            admit(session, ["allowed": true, "seesTabs": session.consent.seesTabs])
         } else {
+            let hello = session.hello
+            session.hello = nil
             hello?(AgentRefusal(code: "not_allowed", message: "You were not allowed to use Search").said)
             // Said, then gone.
             DispatchQueue.main.async { [weak self, weak session] in
@@ -1088,11 +1350,7 @@ final class AgentControl: ObservableObject {
             objectWillChange.send()
             Self.log.notice("allowed without asking: \(session.client, privacy: .public) (\(session.program, privacy: .public))")
             admitted(session)
-            let hello = session.hello
-            session.hello = nil
-            hello?(["allowed": true, "seesTabs": true, "unasked": true])
-            began(session)
-            pump(session)
+            admit(session, ["allowed": true, "seesTabs": true, "unasked": true])
             return
         }
         guard let entry = AgentTrust.match(client: session.client, launcher: session.launcher, passed: passed,
@@ -1112,9 +1370,19 @@ final class AgentControl: ObservableObject {
         trust.used(seen)
         Self.log.notice("allowed automatically: \(session.client, privacy: .public), started by \(session.launcher?.identifier ?? "", privacy: .public) of team \(session.launcher?.team ?? "", privacy: .public)")
         admitted(session)
+        admit(session, ["allowed": true, "seesTabs": session.consent.seesTabs, "remembered": true])
+    }
+
+    /// Allowed, asked or not: its tabs back if it lost them, its token and
+    /// the answer to its hello, Stop in the window, and its requests.
+    private func admit(_ session: AgentSession, _ said: [String: Any]) {
+        var said = said
+        let back = reclaim(session)
+        said["resume"] = session.resumeToken
+        if back > 0 { said["resumed"] = back }
         let hello = session.hello
         session.hello = nil
-        hello?(["allowed": true, "seesTabs": session.consent.seesTabs, "remembered": true])
+        hello?(said)
         began(session)
         pump(session)
     }
@@ -1158,6 +1426,12 @@ final class AgentControl: ObservableObject {
         let busy = quiet < (idleForTest ?? Self.idle)
         if session.busy != busy { session.busy = busy }
         if !busy { work(on: nil, session) }
+        // Pages it hasn't worked with for a while are throttled again, as
+        // any page out of sight is.
+        for (id, when) in session.used where now.timeIntervalSince(when) >= Self.drawFor {
+            session.used[id] = nil
+            if let tab = tab(id, in: session.browser) { PageRoom.shared.draw(tab, false) }
+        }
         if quiet >= (letGoForTest ?? Self.letGo) {
             // Said first, so the client knows to ask again when it next
             // needs Search, rather than taking it for Stop.
@@ -1167,11 +1441,22 @@ final class AgentControl: ObservableObject {
         }
     }
 
-    /// The dot goes to the tab it is working in now, and off the one before.
+    /// The dot goes to the tab it is working in now, and off the one before;
+    /// and the page is drawn while it works with it, off screen or not.
     private func work(on tab: Tab?, _ session: AgentSession) {
         if let before = session.workingOn, before !== tab { before.agentWorking = false }
         session.workingOn = tab
         if let tab, !tab.agentWorking { tab.agentWorking = true }
+        if let tab { drawn(tab, session) }
+    }
+
+    /// A page off every screen counts as covered, and WebKit stops drawing
+    /// it and slows its timers: a WebGL app's canvas (Figma's) never loads,
+    /// or pictures black. Drawn while the agent works with it, and a while
+    /// after (drawFor).
+    private func drawn(_ tab: Tab, _ session: AgentSession) {
+        session.used[tab.id] = Date()
+        PageRoom.shared.draw(tab, true)
     }
 
     /// The bench's, in a test run: shorter waits for idle and letting go.
@@ -1190,8 +1475,9 @@ final class AgentControl: ObservableObject {
     var state: [String: Any] {
         // Every tab wearing the dot, in every window.
         let marked = Browsers.all.flatMap(\.tabs).filter(\.agentWorking).map { Bench.short($0) }
+        let held = holds.values.reduce(0) { $0 + $1.own.count }
         guard let session else { return ["running": running, "connected": false, "sessions": 0,
-                                   "pillDrawn": false, "marked": marked] }
+                                   "pillDrawn": false, "marked": marked, "held": held] }
         let state: String = switch session.consent.state {
         case .connected: "connected"
         case .asking: "asking"
@@ -1203,7 +1489,7 @@ final class AgentControl: ObservableObject {
                 "networkAsking": session.networkAsking, "client": session.client,
                 "program": session.program, "seesTabs": session.consent.seesTabs, "wantsTabs": session.wantsTabs,
                 "drawn": session.allowButton?.window != nil && session.tabsBox?.window != nil,
-                "own": session.own.count, "auto": session.auto, "justAdmitted": session.justAdmitted, "admissions": admissions, "wantsAlways": session.wantsAlways,
+                "own": session.own.count, "held": held, "auto": session.auto, "justAdmitted": session.justAdmitted, "admissions": admissions, "wantsAlways": session.wantsAlways,
                 "offersAlways": session.noAlways == nil, "noAlways": session.noAlways ?? "",
                 "alwaysDrawn": session.alwaysBox?.window != nil, "busy": session.busy,
                 "pillDrawn": session.stopButton?.window != nil, "overPage": stopOverPage,
@@ -1214,13 +1500,25 @@ final class AgentControl: ObservableObject {
 
     /// A tab an agent's tab opened (Browser's createWebViewWith): its own too.
     func adopted(_ tab: Tab, from opener: Tab) {
-        guard let session = owner(of: opener.id) else { return }
-        session.own.insert(tab.id)
-        owners[tab.id] = session.id
+        guard let keeper = owners[opener.id] else { return }
+        owners[tab.id] = keeper
+        if let session = sessions[keeper] {
+            session.own.insert(tab.id)
+            session.born[tab.id] = Date()
+        } else if let token = holds.first(where: { $0.value.keeper == keeper })?.key {
+            holds[token]?.own.insert(tab.id)
+        }
     }
 
     func closed(_ tab: Tab) {
+        if let keeper = owners[tab.id], sessions[keeper] == nil {
+            owners[tab.id] = nil
+            for (token, hold) in holds where hold.keeper == keeper { holds[token]?.own.remove(tab.id) }
+            return
+        }
         guard let session = owner(of: tab.id) else { return }
+        session.born[tab.id] = nil
+        session.used[tab.id] = nil
         if let capture = session.networkCaptures.removeValue(forKey: tab.id) {
             DevToolsPackages.shared.plugin("full")?.perform("network_stop", arguments: ["capture": capture.key],
                                                             webView: capture.web) { _ in }
@@ -1284,7 +1582,7 @@ final class AgentControl: ObservableObject {
                 // Always one answer: network calls are off the request clock
                 // (they may wait on the question), so silence would hang it.
                 guard let self, let session, self.live(session), self.owner(of: tab.id) === session,
-                      session.browser?.tabs.contains(where: { $0.id == tab.id }) == true else {
+                      self.has(session.browser, tab) else {
                     session?.networkCaptures[tab.id] = nil
                     answer(AgentRefusal(code: "stale_page", message: "The tab closed or the agent stopped").said)
                     return
@@ -1339,6 +1637,8 @@ final class AgentControl: ObservableObject {
         if verb == "hello" {
             session.greeted = true
             session.client = AgentRules.clientName(request["client"])
+            // Handed back by a helper whose connection was lost: its tabs, once allowed (reclaim).
+            session.resumeAsked = (request["resume"] as? String).map { String($0.prefix(128)) }
             session.browser = Browsers.all.first { $0.window?.isKeyWindow == true } ?? Browsers.primary
             guard session.browser != nil else {
                 refuse(AgentRefusal(code: "no_window", message: "Search has no window open"))
@@ -1393,39 +1693,61 @@ final class AgentControl: ObservableObject {
                         return
                     }
                 }
+                // What to wait for once loaded, checked before any tab opens.
+                let until = try Self.until(request)
+                let open = session.own.filter { id in rows(browser).contains { $0.id == id } }.count
+                guard open < Self.tabsAtOnce else {
+                    throw AgentRefusal(code: "too_many_tabs", message: "You already have \(open) tabs open in Search",
+                                       hint: "close_tab the ones you are done with (list_tabs shows them), then open again.")
+                }
+                let began = Date()
                 let tab = browser.benchOpen(url, agent: true, group: browser.agentGroup(for: session.client), load: false)
                 session.own.insert(tab.id)
+                session.born[tab.id] = Date()
                 owners[tab.id] = session.id
-                work(on: tab, session)
                 PageRoom.shared.house(tab)
+                work(on: tab, session)
+                let loaded: ([String: Any]) -> Void = { [weak self] out in
+                    guard let self else { return }
+                    var out = out
+                    if let landed = tab.address, !Self.same(landed, url) { out["redirected"] = true }
+                    self.then(until, out, tab, session, began: began, within: Self.wait(request, 20), answer)
+                }
                 if capture {
                     networkCall("network_start", on: tab, session: session, args: [:]) { [weak self] result in
                         if result["error"] != nil {
-                            browser.close(tab)
+                            browser.closeAnywhere(tab)
                             session.own.remove(tab.id)
                             answer(result)
                         } else {
                             tab.go(to: url)
-                            self?.settle(tab, session, timeout: request["timeout"] as? Double ?? 20, answer)
+                            self?.settle(tab, session, timeout: Self.wait(request, 20), loaded)
                         }
                     }
                 } else {
                     tab.go(to: url)
-                    settle(tab, session, timeout: request["timeout"] as? Double ?? 20, answer)
+                    settle(tab, session, timeout: Self.wait(request, 20), loaded)
                 }
             case "go":
                 let tab = try self.tab(request, session, browser, .drive)
                 guard let url = AgentRules.address(request["url"] as? String ?? "") else { throw Self.badAddress }
+                let until = try Self.until(request)
+                let began = Date()
+                PageRoom.shared.house(tab)
                 tab.go(to: url)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                    self?.settle(tab, session, timeout: request["timeout"] as? Double ?? 20, answer)
+                    self?.settle(tab, session, timeout: Self.wait(request, 20)) { out in
+                        var out = out
+                        if let landed = tab.address, !Self.same(landed, url) { out["redirected"] = true }
+                        self?.then(until, out, tab, session, began: began, within: Self.wait(request, 20), answer)
+                    }
                 }
             case "back", "forward":
                 let tab = try self.tab(request, session, browser, .drive)
                 PageRoom.shared.house(tab)
                 if verb == "back" { tab.web.goBack() } else { tab.web.goForward() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.settle(tab, session, timeout: request["timeout"] as? Double ?? 20, answer)
+                    self?.settle(tab, session, timeout: Self.wait(request, 20), answer)
                 }
             case "close":
                 let tab = try self.tab(request, session, browser, .drive)
@@ -1434,7 +1756,7 @@ final class AgentControl: ObservableObject {
                     DevToolsPackages.shared.plugin("full")?.perform("network_stop", arguments: ["capture": capture.key],
                                                                     webView: capture.web) { _ in }
                 }
-                browser.close(tab)
+                browser.closeAnywhere(tab)
                 session.forget(handle)
                 answer(["closed": handle])
             case "read":
@@ -1451,9 +1773,10 @@ final class AgentControl: ObservableObject {
                 }
                 guard live(session) else { throw AgentRefusal(code: "stopped", message: "Stopped in Search") }
                 PageRoom.shared.house(tab)
+                PageRoom.shared.focus(tab)
                 PageHands.key(tab.web, code: key.code, characters: key.characters, flags: key.flags)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.settle(tab, session, timeout: 10, answer)
+                    self?.settle(tab, session, timeout: Self.wait(request, 10), answer)
                 }
             case "scroll":
                 try scroll(request, session, browser, answer)
@@ -1479,7 +1802,16 @@ final class AgentControl: ObservableObject {
                     networkCall(verb, on: tab, session: session, args: request, answer)
                 }
             case "bye":
-                answer(["bye": true])
+                // Its tabs stay for you to look at, unless it closes them as it goes.
+                var closed = 0
+                if request["close_tabs"] as? Bool == true {
+                    for id in session.own {
+                        guard let tab = tab(id, in: browser) else { continue }
+                        browser.closeAnywhere(tab)
+                        closed += 1
+                    }
+                }
+                answer(["bye": true, "closed": closed])
                 DispatchQueue.main.async { [weak self] in self?.end(session, "it said goodbye") }
             default:
                 throw AgentRefusal(code: "no_verb", message: "Search doesn't do “\(verb)” for an agent")
@@ -1500,8 +1832,9 @@ final class AgentControl: ObservableObject {
     /// A private tab is never found, and a tab of yours is read at most.
     private func tab(_ request: [String: Any], _ session: AgentSession, _ browser: Browser, _ use: AgentConsent.Use) throws -> Tab {
         let handle = request["page"] as? String ?? ""
-        let found = session.pages[handle].flatMap { id in browser.tabs.first { $0.id == id } }
-        if let found, let owner = owner(of: found.id), owner !== session {
+        // Its own in any space's row; one of yours in any it was listed in.
+        let found = session.pages[handle].flatMap { id in tab(id, in: browser) }
+        if let found, let keeper = owners[found.id], keeper != session.id {
             session.forget(handle)
             throw AgentRefusal(code: "stale_page", message: "That page belongs to another agent")
         }
@@ -1509,13 +1842,13 @@ final class AgentControl: ObservableObject {
             ?? "stale_page"
         switch refusal {
         case nil:
-            work(on: found, session)
             // One of yours it may use: woken if asleep (as a tab restored
             // at launch is), and laid out off screen if not on yours.
-            if let found, owner(of: found.id) == nil, session.consent.usesTabs {
+            if let found, owners[found.id] == nil, session.consent.usesTabs {
                 found.wake()
                 PageRoom.shared.house(found, yours: true)
             }
+            work(on: found, session)
             return found!
         case "not_yours":
             throw AgentRefusal(code: "not_yours", message: "That tab is the person's own: it can be read, never used",
@@ -1543,9 +1876,18 @@ final class AgentControl: ObservableObject {
 
     /// A script of Search's, in Search's world, on the tab's page: its own
     /// tab housed off screen first; one of yours read as it is, and never
-    /// woken for it.
+    /// woken for it. `world`: Search's own, unless a script must see into
+    /// closed shadow roots (PageRoom.closedWorld). A page too busy to run
+    /// it — loading, drawing — is said to be, rather than waited on for ever.
     private func page(_ tab: Tab, _ session: AgentSession, _ script: String, until: Date? = nil,
-                      _ done: @escaping (Result<[String: Any], AgentRefusal>) -> Void) {
+                      in world: WKContentWorld? = nil, within: TimeInterval = pageAnswer,
+                      _ given: @escaping (Result<[String: Any], AgentRefusal>) -> Void) {
+        var finished = false
+        let done: (Result<[String: Any], AgentRefusal>) -> Void = { result in
+            guard !finished else { return }
+            finished = true
+            given(result)
+        }
         guard live(session) else {
             done(.failure(AgentRefusal(code: "stopped", message: "Stopped in Search")))
             return
@@ -1558,7 +1900,7 @@ final class AgentControl: ObservableObject {
             let limit = until ?? Date().addingTimeInterval(15)
             if Date() < limit {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                    self?.page(tab, session, script, until: limit, done)
+                    self?.page(tab, session, script, until: limit, in: world, within: within, given)
                 }
                 return
             }
@@ -1574,13 +1916,18 @@ final class AgentControl: ObservableObject {
             return
         }
         let wasOwn = owner(of: tab.id) === session
-        web.evaluateJavaScript(script, in: nil, in: Web.world) { [weak self] result in
+        DispatchQueue.main.asyncAfter(deadline: .now() + within) {
+            done(.failure(AgentRefusal(
+                code: "page_busy", message: "The page didn't answer within \(Int(within.rounded(.up))) s: it is busy loading or drawing",
+                hint: "Call again in a moment, or wait_for something it shows once it is ready.")))
+        }
+        web.evaluateJavaScript(script, in: nil, in: world ?? Web.world) { [weak self] result in
             guard let self, live(session) else {
                 done(.failure(AgentRefusal(code: "stopped", message: "Stopped in Search")))
                 return
             }
-            guard session.browser?.tabs.contains(where: { $0.id == tab.id }) == true,
-                  (wasOwn ? owner(of: tab.id) === session : owner(of: tab.id) == nil) else {
+            guard has(session.browser, tab),
+                  (wasOwn ? owner(of: tab.id) === session : owners[tab.id] == nil) else {
                 done(.failure(AgentRefusal(code: "stale_page", message: "The tab closed while reading")))
                 return
             }
@@ -1611,21 +1958,22 @@ final class AgentControl: ObservableObject {
         return out
     }
 
-    /// Once the page has stopped loading, or the time is up.
+    /// Once the page has stopped loading, or the time is up. Its document
+    /// loaded is all `loading: false` says: a single-page app may go on
+    /// fetching and drawing (`then`).
     private func settle(_ tab: Tab, _ session: AgentSession, timeout: Double, _ answer: @escaping ([String: Any]) -> Void) {
-        let limit = Date().addingTimeInterval(min(max(timeout, 0), 30))
+        let limit = Date().addingTimeInterval(min(max(timeout, 0), Self.longest))
         func look() {
-            guard live(session), usable(tab, by: session),
-                  session.browser?.tabs.contains(where: { $0.id == tab.id }) == true else {
+            guard live(session), usable(tab, by: session), has(session.browser, tab) else {
                 answer(AgentRefusal(code: "stale_page", message: "The tab closed while waiting").said)
                 return
             }
+            session.used[tab.id] = Date()
             if !tab.loading, tab.address != nil {
                 // A beat for the document's own scripts to settle.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self else { return }
-                    guard live(session), usable(tab, by: session),
-                          session.browser?.tabs.contains(where: { $0.id == tab.id }) == true else {
+                    guard live(session), usable(tab, by: session), has(session.browser, tab) else {
                         answer(AgentRefusal(code: "stale_page", message: "The tab closed while waiting").said)
                         return
                     }
@@ -1645,12 +1993,16 @@ final class AgentControl: ObservableObject {
     }
 
     private func tabs(_ session: AgentSession, _ browser: Browser, _ answer: @escaping ([String: Any]) -> Void) {
-        let live = Set(browser.tabs.map(\.id))
+        let all = rows(browser)
+        let live = Set(all.map(\.id))
         for (handle, id) in session.pages where !live.contains(id) { session.forget(handle) }
         for id in session.own.subtracting(live) { session.own.remove(id); owners[id] = nil }
-        let shown = browser.tabs.filter { tab in
-            if let owner = owner(of: tab.id), owner !== session { return false }
-            return AgentRules.refusal(for: tab, own: owner(of: tab.id) === session, consent: session.consent, use: .read) == nil
+        let here = Set(browser.tabs.map(\.id))
+        // Its own wherever they are; yours in the space on screen.
+        let shown = all.filter { tab in
+            if let keeper = owners[tab.id] { return keeper == session.id }
+            return here.contains(tab.id)
+                && AgentRules.refusal(for: tab, own: false, consent: session.consent, use: .read) == nil
         }
         answer(["tabs": shown.map { tab -> [String: Any] in
             var out = describe(tab, session)
@@ -1689,29 +2041,73 @@ final class AgentControl: ObservableObject {
         }
     }
 
+    /// An element of the last read, at its middle; or a point of the page
+    /// (`page`, `x`, `y`), such as a spot on a canvas no read can name —
+    /// what is there looked at first, as an element is, and never a frame.
     private func click(_ request: [String: Any], _ session: AgentSession, _ browser: Browser, _ answer: @escaping ([String: Any]) -> Void) throws {
-        let (tab, page, snap, index) = try element(request, session, browser)
+        let tab: Tab, page: String, script: String
+        if request["element"] == nil, let x = Self.number(request["x"]), let y = Self.number(request["y"]) {
+            tab = try self.tab(request, session, browser, .drive)
+            page = session.handle(for: tab)
+            script = PageScripts.point(x: x, y: y)
+        } else {
+            let (found, handle, snap, index) = try element(request, session, browser)
+            tab = found
+            page = handle
+            script = PageScripts.touch(key: Self.key, snap: snap, index: index, how: "click", text: nil, replace: true, strict: true)
+        }
         let before = tab.address
-        self.page(tab, session, PageScripts.touch(key: Self.key, snap: snap, index: index, how: "click", text: nil, replace: true, strict: true)) { [weak self] result in
+        // A page's own address change, a pushState after the click's
+        // handlers, waited for this long at most.
+        let settling = min(max(Self.number(request["settle"]) ?? 1, 0), 5)
+        let waits = max(0.5, Self.wait(request, 10) - settling)
+        self.page(tab, session, script) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let refusal): answer(refusal.said)
             case .success(let seen):
                 guard self.live(session) else { return answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said) }
+                PageRoom.shared.focus(tab)
                 guard let at = seen["at"] as? [Double], PageHands.click(tab.web, at: at) else {
                     answer(AgentRefusal(code: "not_clicked", message: "The page had nowhere to click").said)
                     return
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    self.settle(tab, session, timeout: request["timeout"] as? Double ?? 10) { out in
-                        var out = out
-                        out["page"] = page
-                        out["navigated"] = tab.address != before
-                        answer(out)
+                    self.settle(tab, session, timeout: waits) { out in
+                        guard out["error"] == nil, tab.address == before, settling > 0 else {
+                            return answer(self.clicked(out, page: page, seen: seen, moved: tab.address != before))
+                        }
+                        let limit = Date().addingTimeInterval(settling)
+                        @MainActor func look() {
+                            guard self.live(session), self.has(session.browser, tab) else {
+                                return answer(AgentRefusal(code: "stale_page", message: "The tab closed while waiting").said)
+                            }
+                            if tab.address != before || Date() >= limit {
+                                return answer(self.clicked(self.describe(tab, session), page: page, seen: seen,
+                                                           moved: tab.address != before))
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }
+                        }
+                        look()
                     }
                 }
             }
         }
+    }
+
+    private func clicked(_ out: [String: Any], page: String, seen: [String: Any], moved: Bool) -> [String: Any] {
+        guard out["error"] == nil else { return out }
+        var out = out
+        out["page"] = page
+        out["navigated"] = moved
+        if let role = seen["role"] as? String {
+            out["clicked"] = ["role": role, "name": seen["name"] as? String ?? ""]
+        }
+        return out
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        (value as? Double) ?? (value as? Int).map(Double.init) ?? (value as? NSNumber)?.doubleValue
     }
 
     private func type(_ request: [String: Any], _ session: AgentSession, _ browser: Browser, _ answer: @escaping ([String: Any]) -> Void) throws {
@@ -1734,7 +2130,7 @@ final class AgentControl: ObservableObject {
             guard request["submit"] as? Bool == true else { return answer(out) }
             touch("submit", "") { [weak self] _ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    self?.settle(tab, session, timeout: request["timeout"] as? Double ?? 10) { state in
+                    self?.settle(tab, session, timeout: Self.wait(request, 10)) { state in
                         answer(out.merging(state) { mine, _ in mine })
                     }
                 }
@@ -1782,7 +2178,7 @@ final class AgentControl: ObservableObject {
 
     private func waitFor(_ request: [String: Any], _ session: AgentSession, _ browser: Browser, _ answer: @escaping ([String: Any]) -> Void) throws {
         let tab = try self.tab(request, session, browser, .read)
-        let timeout = min(max(request["timeout"] as? Double ?? 10, 0), 30)
+        let timeout = Self.wait(request, 10)
         let condition: AgentRules.Condition
         switch AgentRules.condition(request, own: usable(tab, by: session)) {
         case .failure(let refusal): throw refusal
@@ -1791,35 +2187,60 @@ final class AgentControl: ObservableObject {
         if condition.none {
             settle(tab, session, timeout: timeout) { out in
                 if out["timeout"] as? Bool == true {
-                    answer(AgentRefusal(code: "timeout", message: "Still loading after \(Int(timeout)) s").said)
+                    answer(AgentRefusal(code: "timeout", message: "Still loading after \(Int(timeout)) s", hint: Self.longer(request)).said)
                 } else {
                     answer(out)
                 }
             }
             return
         }
-        let began = Date()
+        poll(condition, on: tab, session, began: Date(), within: timeout) { result in
+            switch result {
+            case .success(let out): answer(out)
+            case .failure(let refusal) where refusal.code == "timeout":
+                answer(AgentRefusal(code: "timeout", message: refusal.message,
+                                    hint: "Nothing was repeated. \(Self.longer(request)) read_page shows where the page is.").said)
+            case .failure(let refusal): answer(refusal.said)
+            }
+        }
+    }
+
+    /// What a timeout says of the time asked for and the time given.
+    private static func longer(_ request: [String: Any]) -> String {
+        let asked = number(request["timeout"]) ?? 0
+        return asked > longest
+            ? "\(Int(longest)) s is the most one call waits, though \(Int(asked)) were asked for: call again to wait longer."
+            : "Call again to wait longer (\(Int(longest)) s at most each time)."
+    }
+
+    /// Until the condition holds on the page, within `within` seconds of
+    /// `began`: met, timed out, or why it can't be waited on.
+    private func poll(_ condition: AgentRules.Condition, on tab: Tab, _ session: AgentSession, began: Date,
+                      within: Double, _ done: @escaping (Result<[String: Any], AgentRefusal>) -> Void) {
         func look() {
-            guard live(session) else { return }
+            guard live(session) else { return done(.failure(AgentRefusal(code: "stopped", message: "Stopped in Search"))) }
+            session.used[tab.id] = Date()
             // On your tab nothing is asked of the page: its address and title
             // are Search's to know.
             let asked: (@escaping (Result<[String: Any], AgentRefusal>) -> Void) -> Void = condition.page.isEmpty
                 ? { done in done(.success(["met": true, "url": tab.address?.absoluteString ?? "", "title": tab.title])) }
-                : { done in self.page(tab, session, PageScripts.check(condition.page), done) }
+                : { done in
+                    let left = within - Date().timeIntervalSince(began)
+                    self.page(tab, session, PageScripts.check(condition.page), within: max(1, min(Self.pageAnswer, left)), done)
+                }
             asked { result in
                 if case .success(let out) = result,
                    condition.met(page: out["met"] as? Bool == true, url: out["url"] as? String ?? "", title: out["title"] as? String ?? "") {
-                    answer(["met": true, "page": session.handle(for: tab), "url": AgentRules.url(out["url"] as? String ?? ""),
-                            "title": out["title"] ?? "", "waitedMs": Int(Date().timeIntervalSince(began) * 1000)])
+                    done(.success(["met": true, "page": session.handle(for: tab), "url": AgentRules.url(out["url"] as? String ?? ""),
+                                   "title": out["title"] ?? "", "waitedMs": Int(Date().timeIntervalSince(began) * 1000)]))
                     return
                 }
-                if case .failure(let refusal) = result, ["bad_condition", "stopped"].contains(refusal.code) {
-                    answer(refusal.said)
+                if case .failure(let refusal) = result, ["bad_condition", "stopped", "stale_page"].contains(refusal.code) {
+                    done(.failure(refusal))
                     return
                 }
-                guard Date().timeIntervalSince(began) < timeout else {
-                    answer(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
-                                        hint: "Nothing was repeated. read_page to see where the page is.").said)
+                guard Date().timeIntervalSince(began) < within else {
+                    done(.failure(AgentRefusal(code: "timeout", message: "Not met within \(Int(within)) s")))
                     return
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { look() }
@@ -1828,44 +2249,131 @@ final class AgentControl: ObservableObject {
         look()
     }
 
+    /// open_tab's and navigate's `wait_for`, checked before anything moves.
+    private static func until(_ request: [String: Any]) throws -> AgentRules.Condition? {
+        guard let asked = request["wait_for"] else { return nil }
+        guard let fields = asked as? [String: Any] else {
+            throw AgentRefusal(code: "bad_condition", message: "wait_for is an object: text, url, title, selector, role, name")
+        }
+        switch AgentRules.condition(fields, own: true) {
+        case .failure(let refusal): throw refusal
+        case .success(let condition): return condition.none ? nil : condition
+        }
+    }
+
+    /// A page loaded, then what it was to show, in what is left of the
+    /// time: the page handle comes back either way, with `met`.
+    private func then(_ until: AgentRules.Condition?, _ out: [String: Any], _ tab: Tab, _ session: AgentSession,
+                      began: Date, within: Double, _ answer: @escaping ([String: Any]) -> Void) {
+        guard let until, out["error"] == nil else { return answer(out) }
+        poll(until, on: tab, session, began: began, within: within) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let met):
+                var out = self.describe(tab, session).merging(out) { _, before in before }
+                out["met"] = true
+                out["url"] = met["url"] ?? out["url"]
+                out["title"] = met["title"] ?? out["title"]
+                out["loading"] = tab.loading
+                out["waitedMs"] = met["waitedMs"]
+                answer(out)
+            case .failure(let refusal) where refusal.code == "timeout":
+                var out = self.describe(tab, session).merging(out) { now, _ in now }
+                out["met"] = false
+                out["timeout"] = true
+                out["hint"] = "Loaded, but what wait_for asked for didn't show within \(Int(within)) s: wait_for again, or read_page."
+                answer(out)
+            case .failure(let refusal):
+                answer(refusal.said)
+            }
+        }
+    }
+
+    /// The same page as asked for, near enough: a trailing slash, a
+    /// fragment or another query isn't somewhere else.
+    nonisolated static func same(_ landed: URL, _ asked: URL) -> Bool {
+        func trimmed(_ path: String) -> String { path.hasSuffix("/") ? String(path.dropLast()) : path }
+        return landed.host?.lowercased() == asked.host?.lowercased() && trimmed(landed.path) == trimmed(asked.path)
+    }
+
     /// A picture of its own tab only, with every secret field and card
-    /// form blacked out before it leaves.
+    /// form blacked out before it leaves, and what was blacked out and why.
     private func shot(_ request: [String: Any], _ session: AgentSession, _ browser: Browser, _ answer: @escaping ([String: Any]) -> Void) throws {
         let tab = try self.tab(request, session, browser, .drive)
         let width = (request["width"] as? Double).map { min(max($0, 200), 2560) }
         let key = Self.key + "Hidden"
+        // Where closed shadow roots can be looked into, what is in them is
+        // found there; elsewhere every element that might hold one is
+        // blacked out, a guess that takes many an empty one with it.
+        let closed = PageRoom.closedWorld
         // Put back whatever happens, alive or not: the page is yours too.
         func putBack() {
             tab.web.evaluateJavaScript(PageScripts.shown(key: key), in: nil, in: Web.world) { _ in }
+            if let closed { tab.web.evaluateJavaScript(PageScripts.shown(key: key), in: nil, in: closed) { _ in } }
+        }
+        func failed(_ result: Result<[String: Any], AgentRefusal>) -> Bool {
+            guard case .failure(let refusal) = result else { return false }
+            putBack()
+            answer(refusal.said)
+            return true
         }
         // Hidden in the page for the time of the picture, so a scroll
         // between measuring and taking it can't uncover anything; the
         // boxes are painted over as well.
-        page(tab, session, PageScripts.hidden(key: key)) { result in
-            guard case .success(let found) = result else {
-                putBack()
-                if case .failure(let refusal) = result { answer(refusal.said) }
-                return
+        page(tab, session, PageScripts.hidden(key: key, guess: closed == nil)) { first in
+            guard !failed(first), case .success(let open) = first else { return }
+            let inside: (@escaping (Result<[String: Any], AgentRefusal>) -> Void) -> Void = { done in
+                guard let closed else { return done(.success([:])) }
+                self.page(tab, session, PageScripts.closedHidden(key: key), in: closed, done)
             }
-            guard self.live(session) else {
-                putBack()
-                return answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said)
-            }
-            PageHands.snapshot(tab.web, width: width) { taken in
-                putBack()
-                switch taken {
-                case .failure(let error):
-                    answer(AgentRefusal(code: "no_picture", message: error.localizedDescription).said)
-                case .success(let rep):
-                    let across = found["width"] as? Double ?? Double(rep.pixelsWide)
-                    let scale = across > 0 ? Double(rep.pixelsWide) / across : 1
-                    let boxes = (found["boxes"] as? [[Double]] ?? []).filter { $0.count == 4 }
-                    guard let png = Self.blackedOut(rep, boxes: boxes, scale: scale) else {
-                        answer(AgentRefusal(code: "no_picture", message: "No picture").said)
-                        return
+            inside { second in
+                guard !failed(second), case .success(let shut) = second else { return }
+                guard self.live(session) else {
+                    putBack()
+                    return answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said)
+                }
+                // A page that never draws again doesn't keep its fields
+                // hidden, or the agent waiting: put back, and said.
+                var pictured = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+                    guard !pictured else { return }
+                    pictured = true
+                    putBack()
+                    answer(AgentRefusal(code: "page_busy", message: "The page didn't draw within 15 s",
+                                        hint: "Call again in a moment, or wait_for something it shows once it is ready.").said)
+                }
+                PageHands.snapshot(tab.web, width: width) { taken in
+                    guard !pictured else { return }
+                    pictured = true
+                    putBack()
+                    switch taken {
+                    case .failure(let error):
+                        answer(AgentRefusal(code: "no_picture", message: error.localizedDescription).said)
+                    case .success(let rep):
+                        let across = open["width"] as? Double ?? Double(rep.pixelsWide)
+                        let scale = across > 0 ? Double(rep.pixelsWide) / across : 1
+                        var boxes: [[Double]] = [], why: [String] = []
+                        for found in [open, shut] {
+                            let these = found["boxes"] as? [[Double]] ?? []
+                            let reasons = found["why"] as? [String] ?? []
+                            for (index, box) in these.enumerated() where box.count == 4 {
+                                boxes.append(box)
+                                why.append(index < reasons.count ? reasons[index] : "secret")
+                            }
+                        }
+                        guard let png = Self.blackedOut(rep, boxes: boxes, scale: scale) else {
+                            answer(AgentRefusal(code: "no_picture", message: "No picture").said)
+                            return
+                        }
+                        var counts: [String: Int] = [:]
+                        for reason in why { counts[reason, default: 0] += 1 }
+                        let listed = zip(boxes, why).prefix(40).map { box, reason -> [String: Any] in
+                            ["why": reason, "box": box.map { Int($0.rounded()) }]
+                        }
+                        answer(["png": png.base64EncodedString(), "width": rep.pixelsWide, "height": rep.pixelsHigh,
+                                "blackedOut": boxes.count, "why": counts, "masked": listed,
+                                "page": session.handle(for: tab)])
                     }
-                    answer(["png": png.base64EncodedString(), "width": rep.pixelsWide, "height": rep.pixelsHigh,
-                            "blackedOut": boxes.count, "page": session.handle(for: tab)])
                 }
             }
         }

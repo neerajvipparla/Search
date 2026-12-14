@@ -260,7 +260,7 @@ enum PageScripts {
       try {
         if (c.text != null) ok = ok && !!document.body && document.body.innerText.indexOf(c.text) !== -1;
         if (c.url != null) ok = ok && location.href.indexOf(c.url) !== -1;
-        if (c.selector != null) { var e = document.querySelector(c.selector); ok = ok && !!e && visible(e); }
+        if (c.selector != null) ok = ok && Array.prototype.some.call(document.querySelectorAll(c.selector), visible);
         if (c.role != null || c.name != null) {
           var want = c.name == null ? null : String(c.name).toLowerCase();
           ok = ok && candidates().some(function (el) {
@@ -276,19 +276,34 @@ enum PageScripts {
     })
     """#
 
-    /// What a picture of the page must not show: every secret field (by
-    /// what it says it is, or because Search filled it or saw it as a
-    /// password: the shared secret set), and everything whose inside isn't
-    /// read here and so can't be vouched for — every frame, whoever's it
-    /// is, every embed and object, and an element that draws something but
-    /// shows no inside to read, as one with a closed shadow root does. A
-    /// custom element that does so is always counted; a standard one that
-    /// can carry a shadow root (div, span, section…) only up to a field's or
-    /// a widget's size, or every empty background would go too. A closed
-    /// root on a standard element larger than that, or one whose host also
-    /// has children of its own, is not told apart from an ordinary element.
+    /// What a picture of the page must not show, each with why: every
+    /// secret field (by what it says it is, or because Search filled it or
+    /// saw it as a password: the shared secret set), and everything whose
+    /// inside isn't read here and so can't be vouched for — every frame,
+    /// whoever's it is, every embed and object.
+    ///
+    /// `guess`, where closed shadow roots can't be looked into (before
+    /// macOS 15.4; see closedHidden for after): also an element that draws
+    /// something but shows no inside to read, as one with a closed shadow
+    /// root does. A custom element that does so is always counted; a
+    /// standard one that can carry a shadow root (div, span, section…) only
+    /// up to a field's or a widget's size, or every empty background would
+    /// go too — though every empty overlay, icon and thumbnail of that size
+    /// goes, which is what the guess costs. A closed root on a standard
+    /// element larger than that, or one whose host also has children of
+    /// its own, is not told apart from an ordinary element.
     private static let maskedHelper = #"""
-    function masked() {
+    function kind(el) {
+      var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      var said = [el.name, el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder'),
+        el.labels && el.labels.length ? el.labels[0].innerText : ''].join(' ');
+      if ((el.type || '').toLowerCase() === 'password') return 'password field';
+      if (/(^|\s)cc-/.test(ac) || /cvc|cvv|csc|card.?(number|num|no)|cc.?num/i.test(said)) return 'card field';
+      if (/one-time-code/.test(ac) || /otp|one.?time|2fa|totp|verification.?code|security.?code|\bpin\b/i.test(said))
+        return 'one-time code field';
+      return 'secret field';
+    }
+    function masked(guess) {
       var out = [], roots = [document];
       var hosts = /^(ARTICLE|ASIDE|BLOCKQUOTE|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/;
       while (roots.length) {
@@ -296,48 +311,107 @@ enum PageScripts {
         for (var i = 0; i < all.length; i++) {
           var el = all[i], t = el.tagName;
           if (el.shadowRoot) roots.push(el.shadowRoot);
-          if (/^(IFRAME|FRAME|EMBED|OBJECT|PORTAL|FENCEDFRAME)$/.test(t)) { out.push(el); continue; }
-          if ((t === 'INPUT' || t === 'TEXTAREA') && secret(el)) { out.push(el); continue; }
-          if (el.shadowRoot || el.children.length || (el.textContent || '').trim()) continue;
+          if (/^(IFRAME|FRAME|PORTAL|FENCEDFRAME)$/.test(t)) { out.push([el, 'frame']); continue; }
+          if (/^(EMBED|OBJECT)$/.test(t)) { out.push([el, 'embed']); continue; }
+          if ((t === 'INPUT' || t === 'TEXTAREA') && secret(el)) { out.push([el, kind(el)]); continue; }
+          if (!guess || el.shadowRoot || el.children.length || (el.textContent || '').trim()) continue;
           var r = el.getBoundingClientRect();
           if (!r.width || !r.height) continue;
-          if (t.indexOf('-') > 0 || (hosts.test(t) && r.width <= 800 && r.height <= 300)) out.push(el);
+          if (t.indexOf('-') > 0 || (hosts.test(t) && r.width <= 800 && r.height <= 300))
+            out.push([el, 'may hold a closed shadow root']);
         }
       }
       return out;
     }
-    function boxes(els) {
-      var out = [];
-      els.forEach(function (el) {
-        var r = el.getBoundingClientRect();
-        if (r.width && r.height) out.push([r.left - 2, r.top - 2, r.width + 4, r.height + 4]);
+    function boxes(found) {
+      var out = [], why = [];
+      found.forEach(function (pair) {
+        var r = pair[0].getBoundingClientRect();
+        if (r.width && r.height) { out.push([r.left - 2, r.top - 2, r.width + 4, r.height + 4]); why.push(pair[1]); }
       });
-      return out;
+      return { boxes: out, why: why };
+    }
+    function hide(key, found) {
+      var kept = [];
+      found.forEach(function (pair) {
+        var el = pair[0];
+        kept.push([el, el.style.getPropertyValue('opacity'), el.style.getPropertyPriority('opacity')]);
+        el.style.setProperty('opacity', '0', 'important');
+      });
+      globalThis[key] = kept;
+      var out = boxes(found);
+      return JSON.stringify({ boxes: out.boxes, why: out.why, width: innerWidth, height: innerHeight });
     }
 
     """#
 
     /// Where a picture must be blacked out, in CSS pixels of the viewport.
-    static var secrets: String {
-        helpers + maskedHelper
-            + "JSON.stringify({ boxes: boxes(masked()), width: innerWidth, height: innerHeight })"
+    static var secrets: String { secrets(guess: true) }
+
+    static func secrets(guess: Bool) -> String {
+        helpers + maskedHelper + "(function () { var out = boxes(masked(\(guess))); "
+            + "return JSON.stringify({ boxes: out.boxes, why: out.why, width: innerWidth, height: innerHeight }); })()"
     }
 
     /// What a picture must not show, made invisible for the time the picture
     /// is taken (opacity, which nothing inside can undo), and where it was.
     /// Kept under `key` for `shown`, which puts each back as it was.
-    static func hidden(key: String) -> String {
+    static func hidden(key: String, guess: Bool = true) -> String {
+        call(maskedHelper + #"""
+        (function (key, guess) { return hide(key, masked(guess)); })
+        """#, [key, guess])
+    }
+
+    /// The same, inside closed shadow roots, for a world that sees into
+    /// them (PageRoom.closedWorld): Search's own scripts never reach in
+    /// there, so nothing typed in one is known for a secret, and every
+    /// field there is blacked out, with every frame and embed. That world
+    /// sees WebKit's own roots too — inside a field, a video's controls —
+    /// which only elements a page can't give a root of its own have.
+    static func closedHidden(key: String) -> String {
         call(maskedHelper + #"""
         (function (key) {
-          var els = masked(), kept = [];
-          els.forEach(function (el) {
-            kept.push([el, el.style.getPropertyValue('opacity'), el.style.getPropertyPriority('opacity')]);
-            el.style.setProperty('opacity', '0', 'important');
-          });
-          globalThis[key] = kept;
-          return JSON.stringify({ boxes: boxes(els), width: innerWidth, height: innerHeight });
+          var found = [], roots = [[document, false]];
+          var hosts = /^(ARTICLE|ASIDE|BLOCKQUOTE|BODY|DIV|FOOTER|H[1-6]|HEADER|MAIN|NAV|P|SECTION|SPAN)$/;
+          while (roots.length) {
+            var pair = roots.shift(), shut = pair[1], all = pair[0].querySelectorAll('*');
+            for (var i = 0; i < all.length; i++) {
+              var el = all[i], t = el.tagName;
+              if (el.shadowRoot && (t.indexOf('-') > 0 || hosts.test(t)))
+                roots.push([el.shadowRoot, shut || el.shadowRoot.mode === 'closed']);
+              if (!shut) continue;
+              if (/^(IFRAME|FRAME|PORTAL|FENCEDFRAME)$/.test(t)) found.push([el, 'frame in a closed shadow root']);
+              else if (/^(EMBED|OBJECT)$/.test(t)) found.push([el, 'embed in a closed shadow root']);
+              else if (editable(el) || t === 'SELECT') found.push([el, 'field in a closed shadow root']);
+            }
+          }
+          return hide(key, found);
         })
         """#, [key])
+    }
+
+    /// What is at a point of the viewport, before a click there: never a
+    /// frame (its inside isn't the agent's to see) or a file field.
+    static func point(x: Double, y: Double) -> String {
+        call(#"""
+        (function (x, y) {
+          function no(code, message) { return JSON.stringify({ error: code, message: message }); }
+          if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight))
+            return no('out_of_view', 'That point is outside the page as laid out, ' + innerWidth + ' by ' + innerHeight);
+          var hit = document.elementFromPoint(x, y);
+          while (hit && hit.shadowRoot) {
+            var deeper = hit.shadowRoot.elementFromPoint(x, y);
+            if (!deeper || deeper === hit) break;
+            hit = deeper;
+          }
+          if (!hit) return no('not_clicked', 'Nothing is at that point');
+          if (/^(IFRAME|FRAME|EMBED|OBJECT|PORTAL|FENCEDFRAME)$/.test(hit.tagName))
+            return no('in_frame', 'That point is in a frame, which agents never click into');
+          var label = hit.closest ? hit.closest('label') : null, target = (label && label.control) || hit;
+          if (target.tagName === 'INPUT' && /^file$/i.test(target.type || '')) return no('file_input', 'Choosing files is left to you');
+          return JSON.stringify({ ok: true, at: [x, y], role: role(hit), name: name(hit) });
+        })
+        """#, [x, y])
     }
 
     static func shown(key: String) -> String {
@@ -512,6 +586,9 @@ final class PageRoom {
         // Clicks reach its pages straight from Search (PageHands.click):
         // the window itself never takes one, even if it is ever seen.
         window.ignoresMouseEvents = true
+        // Left out of the hiding (⌘H, or launched hidden): hidden with the
+        // app, every page here would count as unseen, drawn or not.
+        window.canHide = false
         window.orderBack(nil)
         self.window = window
         // A screen plugged in or out moves windows that are off every
@@ -545,6 +622,43 @@ final class PageRoom {
         tab.web.autoresizingMask = [.width, .height]
         window.contentView?.addSubview(tab.web)
     }
+
+    /// Whether WebKit draws a page here as if it were seen. A window off
+    /// every screen counts as covered, and WebKit then paints nothing,
+    /// stops requestAnimationFrame and slows the page's timers: a WebGL
+    /// app never finishes loading, and its picture is black. Asked for by
+    /// whoever is working with the page (AgentControl), for as long as it
+    /// does; it holds only while the page is here (PageView.drawWanted).
+    func draw(_ tab: Tab, _ on: Bool) {
+        guard let web = tab.built, web.drawWanted != on else { return }
+        web.drawWanted = on
+    }
+
+    /// The page given the room's keyboard focus, as a click in a window
+    /// gives a page its own: keys pressed then reach what the page
+    /// focused. The room is never the key window, so nothing you type
+    /// ever goes there.
+    func focus(_ tab: Tab) {
+        guard let web = tab.built, let window, web.window === window, window.firstResponder !== web else { return }
+        window.makeFirstResponder(web)
+    }
+
+    /// A world for Search's scripts that sees into closed shadow roots as
+    /// if they were open (_WKContentWorldConfiguration, macOS 15.4): what a
+    /// picture must black out inside one is found there, rather than every
+    /// element that might hold one guessed at. nil where WebKit has none.
+    static let closedWorld: WKContentWorld? = {
+        guard let type = NSClassFromString("_WKContentWorldConfiguration") as? NSObject.Type else { return nil }
+        let configuration = type.init()
+        let make = NSSelectorFromString("_worldWithConfiguration:")
+        let worlds: AnyObject = WKContentWorld.self
+        guard configuration.responds(to: NSSelectorFromString("setAllowAccessToClosedShadowRoots:")),
+              configuration.responds(to: NSSelectorFromString("setName:")),
+              worlds.responds(to: make) else { return nil }
+        configuration.setValue("Search Pictures", forKey: "name")
+        configuration.setValue(true, forKey: "allowAccessToClosedShadowRoots")
+        return worlds.perform(make, with: configuration)?.takeUnretainedValue() as? WKContentWorld
+    }()
 }
 
 // MARK: - a switch's mark
