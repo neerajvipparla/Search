@@ -173,17 +173,25 @@ enum PageScripts {
         el.scrollIntoView({ block: 'center', inline: 'center' });
         var r = el.getBoundingClientRect();
         if (!r.width || !r.height || !visible(el)) return no('not_visible', 'That element is hidden');
-        var x = r.left + r.width / 2, y = r.top + r.height / 2;
-        if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return no('out_of_view', 'That element cannot be scrolled into view');
-        var hit = document.elementFromPoint(x, y);
-        while (hit && hit.shadowRoot) {
-          var deeper = hit.shadowRoot.elementFromPoint(x, y);
-          if (!deeper || deeper === hit) break;
-          hit = deeper;
-        }
-        var label = hit && hit.closest ? hit.closest('label') : null;
-        if (!hit || !(hit === el || el.contains(hit) || (label && label.control === el)))
-          return no('obscured', 'Covered by ' + (hit ? described(hit) : 'nothing at its middle'));
+        // Its middle; or, where that falls on the words around a link that
+        // wraps, the middle of one of its lines.
+        var x, y, label, found = false, seen = false, over = null;
+        [r].concat(Array.prototype.slice.call(el.getClientRects())).some(function (b) {
+          x = b.left + b.width / 2; y = b.top + b.height / 2;
+          if (!b.width || !b.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+          var hit = document.elementFromPoint(x, y);
+          while (hit && hit.shadowRoot) {
+            var deeper = hit.shadowRoot.elementFromPoint(x, y);
+            if (!deeper || deeper === hit) break;
+            hit = deeper;
+          }
+          label = hit && hit.closest ? hit.closest('label') : null;
+          found = !!hit && (hit === el || el.contains(hit) || (!!label && label.control === el));
+          if (!seen) { seen = true; over = hit; }
+          return found;
+        });
+        if (!seen) return no('out_of_view', 'That element cannot be scrolled into view');
+        if (!found) return no('obscured', 'Covered by ' + (over ? described(over) : 'nothing at its middle'));
         if (strict && label && label.control && label.control.tagName === 'INPUT' && /^file$/i.test(label.control.type || ''))
           return no('file_input', 'Choosing files is left to you');
         // A selector naming exactly this element, for the bench's real click;

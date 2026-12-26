@@ -765,13 +765,15 @@ final class Bench {
             // events — trusted, as a hand's is — where `click` only runs
             // element.click() in the page, which a password manager, for one,
             // is right to ignore. `text=Sign in` picks a button or link by its
-            // words. "little": true, in the newest small window's page. Only
-            // on a SEARCH_PROBE run.
+            // words. "at": [x, y] clicks that point of it, found already.
+            // "little": true, in the newest small window's page. Only on a
+            // SEARCH_PROBE run.
             guard Store.testing else { answer(["error": "tap only works on a --test run — it would click in your page"]); return }
             guard let tab = page(request, in: browser), let selector = request["selector"] as? String else { answer(missing(request)); return }
             house(tab)
             let view = tab.web
-            view.evaluateJavaScript(Bench.locate(selector)) { value, error in
+            let at = (request["at"] as? [Double]).flatMap { $0.count == 2 ? "[\($0[0]), \($0[1])]" : nil }
+            view.evaluateJavaScript(at ?? Bench.locate(selector)) { value, error in
                 MainActor.assumeIsolated {
                     guard let point = value as? [Double], point.count == 2, view.window != nil else {
                         answer(["error": error?.localizedDescription ?? "nothing matches \(selector)"])

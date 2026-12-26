@@ -7,7 +7,8 @@ Checked: calls made together are answered as each is ready, not in turn; a
 connection let go after a quiet while is made again, its calls asked
 again, and the token Search gave handed back; a server started again by
 the same client finds that token; Stop reaches every call in flight; a call
-the client cancels is never answered; disconnect forgets the token.
+the client cancels is never answered; disconnect forgets the token; the
+tools that only read say so.
 """
 
 import json
@@ -157,6 +158,14 @@ def main():
     helpers = []
     try:
         h = Helper("opencode"); helpers.append(h)
+
+        # Clients ask the person before a tool that doesn't say it only reads.
+        h.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        says = {x["name"]: x.get("annotations", {}).get("readOnlyHint") for x in h.wait(2)["result"]["tools"]}
+        ok("the tools that only read say so", {n for n, reads in says.items() if reads} == {
+            "list_tabs", "read_page", "wait_for", "screenshot", "network_requests", "network_request"}, says)
+        ok("and every other says it doesn't", None not in says.values(), says)
+
         slow = h.call("wait_for", page="pS", timeout=1.5)
         quick = h.call("read_page", page="pQ")
         ok("a quick call isn't held behind a slow one", h.said(quick, 5) == {"ok": "read", "page": "pQ"})
