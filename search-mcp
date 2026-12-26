@@ -632,7 +632,8 @@ TOOLS = [
         "click",
         passing("click", ["element", "page", "x", "y", "timeout", "settle"]),
         (
-            "Click with a real mouse click: an element from the last read_page at its middle, after checking "
+            "Click with a real mouse click: an element from the last read_page at its middle (or, "
+            "if it wraps and that misses it, the middle of a line), after checking "
             "it is attached, visible and not covered; or, with page, x and y, a point in the page's viewport "
             "(CSS pixels, as read_page's boxes are), such as a spot on a canvas, which also gives the page "
             "the keyboard for press. Never into a frame. Waits for any navigation it started, and up to "
@@ -760,6 +761,9 @@ TOOLS = [
     ),
 ]
 HANDLERS = {name: handler for name, handler, _, _ in TOOLS}
+# The tools that only read, said to the client: Codex, for one, asks the
+# person before each call of a tool that doesn't say so.
+READS = {"list_tabs", "read_page", "wait_for", "screenshot", "network_requests", "network_request"}
 
 INSTRUCTIONS = (
     "This is the person's own Search browser, used with their permission: the first tool call asks them in "
@@ -833,7 +837,8 @@ def handle(message):
     elif method == "ping":
         reply(id, {})
     elif method == "tools/list":
-        reply(id, {"tools": [{"name": n, "description": d, "inputSchema": schema} for n, _, d, schema in TOOLS]})
+        reply(id, {"tools": [{"name": n, "description": d, "inputSchema": schema,
+                               "annotations": {"readOnlyHint": n in READS}} for n, _, d, schema in TOOLS]})
     elif method == "tools/call":
         call(id, params.get("name"), params.get("arguments"))
     else:

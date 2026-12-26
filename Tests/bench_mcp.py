@@ -48,6 +48,15 @@ FORM = """<!doctype html><title>form</title>
   document.body.insertAdjacentHTML('beforeend', '<p>Arrived late</p>') }, 500)">Later</button>
 """
 
+# A link that wraps: its box's middle is on the words around it, not on it.
+# The second is the same under something else.
+WRAPPED = """<!doctype html><title>wrapped</title>
+<style>p { width: 300px; font: 16px/22px Menlo, monospace; margin: 0 }</style>
+<p>plain words before it <a href="/done?name=Wrapped">wrapped link</a> and plain words after it</p>
+<div style="position:relative;margin-top:20px">
+<p>plain words before it <a href="/done?name=Under">covered link</a> and plain words after it</p>
+<div style="position:absolute;inset:0;background:rgba(255,255,255,.5)"></div></div>"""
+
 
 # An article the way a reference site lays one out: a header with a search
 # box, a contents nav, sections of paragraphs full of links, a list of rows,
@@ -92,6 +101,8 @@ class Page(BaseHTTPRequestHandler):
             body = f"<!doctype html><title>done</title><p>Hello {name}</p>"
         elif url.path == "/long":
             body = LONG
+        elif url.path == "/wrapped":
+            body = WRAPPED
         else:
             body = FORM
         data = body.encode()
@@ -225,6 +236,14 @@ try:
 
     said, err = tool("back", session=session, page=page)
     ok("back", not err and said["url"].endswith("/form"), said)
+
+    tool("navigate", session=session, page=page, url=f"{BASE}/wrapped")
+    read, _ = tool("read_page", session=session, page=page)
+    said, err = tool("click", session=session, element=node(read, "link", "covered link")["element"])
+    ok("a wrapped link under something is not clicked", err and code(said) == "obscured", said)
+    said, err = tool("click", session=session, element=node(read, "link", "wrapped link")["element"])
+    ok("a wrapped link is clicked", not err and said.get("trusted") and said["url"].endswith("/done?name=Wrapped"), said)
+
     said, err = tool("navigate", session=session, page=page, url=f"{BASE}/done?name=Nav")
     ok("navigate", not err and said["title"] == "done", said)
 

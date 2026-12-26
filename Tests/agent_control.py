@@ -61,6 +61,15 @@ FORM = """<!doctype html><title>form</title>
 <p><a href="file:///etc/hosts" id="file">A file</a></p>
 """
 
+# A link that wraps: its box's middle is on the words around it, not on it.
+# The second is the same under something else.
+WRAPPED = """<!doctype html><title>wrapped</title>
+<style>p { width: 300px; font: 16px/22px Menlo, monospace; margin: 0 }</style>
+<p>plain words before it <a href="/done?name=Wrapped">wrapped link</a> and plain words after it</p>
+<div style="position:relative;margin-top:20px">
+<p>plain words before it <a href="/done?name=Under">covered link</a> and plain words after it</p>
+<div style="position:absolute;inset:0;background:rgba(255,255,255,.5)"></div></div>"""
+
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -68,6 +77,8 @@ class Page(BaseHTTPRequestHandler):
         if url.path == "/done":
             name = parse_qs(url.query).get("name", [""])[0]
             body = f"<!doctype html><title>done</title><p>Hello {name}</p>"
+        elif url.path == "/wrapped":
+            body = WRAPPED
         elif url.path == "/perm":
             # What a page in an agent's tab is answered when it asks to see,
             # hear, locate or notify: each answer written into the page.
@@ -457,6 +468,16 @@ def main():
         x, err = a.tool("click", page=canvas, x=4000, y=30)
         t.ok("a point off the page isn't clicked", err and code(x) == "out_of_view", x)
         a.tool("close_tab", page=canvas)
+
+        # ---- a link that wraps onto a second line, clicked on a line of it
+        x, err = a.tool("open_tab", url=f"{BASE}/wrapped")
+        wrapped = x.get("page")
+        read_, _ = a.tool("read_page", page=wrapped)
+        x, err = a.tool("click", element=node(read_, "link", "covered link")["element"])
+        t.ok("a wrapped link under something isn't clicked", err and code(x) == "obscured", x)
+        x, err = a.tool("click", element=node(read_, "link", "wrapped link")["element"])
+        t.ok("a wrapped link is clicked", not err and x.get("url", "").endswith("/done?name=Wrapped"), x)
+        a.tool("close_tab", page=wrapped)
 
         # ---- an address the page changes a moment after the click
         x, err = a.tool("open_tab", url=f"{BASE}/push")

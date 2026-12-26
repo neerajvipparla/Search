@@ -601,7 +601,7 @@ def tool_click(args):
     seen = s.page_js(page, touch(snap, index, "click"))
     trusted = bool(seen.get("selector")) and bool(args.get("trusted", True))
     if trusted:
-        s.ask({"do": "tap", "id": tab, "selector": seen["selector"]})
+        s.ask({"do": "tap", "id": tab, "selector": seen["selector"], "at": seen["at"]})
     else:
         s.page_js(page, touch(snap, index, "press"))
     time.sleep(0.3)
@@ -864,7 +864,8 @@ TOOLS = [
         "click",
         tool_click,
         (
-            "Click an element from the last read_page with a real mouse click at its middle, after checking it "
+            "Click an element from the last read_page with a real mouse click at its middle (or, if it "
+            "wraps and that misses it, the middle of a line), after checking it "
             "is attached, visible and not covered. Returns the page's state after any navigation it started."
         ),
         {
